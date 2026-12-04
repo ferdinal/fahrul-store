@@ -153,14 +153,8 @@ router.post('/import', upload.single('file'), async (req, res) => {
             referenceType: 'stock_import',
             referenceItemId: row.product._id,
           }).session(session);
-          const currentInventory = await FinishedGoodsInventoryModel.findOne({
-            product: row.product._id,
-          }).session(session);
 
-          if (
-            previousInitialStockMovement ||
-            currentInventory?.initialStockImportedAt
-          ) {
+          if (previousInitialStockMovement) {
             skippedAlreadyImported += 1;
             continue;
           }
@@ -171,7 +165,6 @@ router.post('/import', upload.single('file'), async (req, res) => {
               $set: {
                 quantity: row.stock,
                 allocatedQuantity: row.allocated,
-                initialStockImportedAt: new Date(),
               },
             },
             { new: true, upsert: true, session, setDefaultsOnInsert: true },

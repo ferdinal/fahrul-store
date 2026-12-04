@@ -273,11 +273,18 @@ router.post(
           }
 
           if (existing) {
-            existing.name = `${version} ${body}`.trim();
-            existing.version = version;
-            existing.body = body;
-            existing.workflow = workflow;
-            await existing.save();
+            await ProductModel.updateOne(
+              { _id: existing._id },
+              {
+                $set: {
+                  name: `${version} ${body}`.trim(),
+                  version,
+                  body,
+                  workflow,
+                },
+              },
+              { runValidators: true },
+            );
             updated += 1;
             if (workflow.length > 0) productsWithWorkflow += 1;
             continue;
