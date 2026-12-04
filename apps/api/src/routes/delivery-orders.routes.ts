@@ -11,7 +11,7 @@ router.use(authenticate, requireRole('delivery'));
 router.get('/', async (_req, res) => {
   try {
     const orders = await CustomerOrderModel.find({
-      status: { $in: ['fulfilled', 'delivered', 'completed'] },
+      status: { $in: ['fulfilled', 'completed'] },
     })
       .populate('items.product', 'name version body')
       .sort({ updatedAt: -1, orderDate: -1 })
@@ -51,13 +51,14 @@ router.patch('/:id/deliver', async (req, res) => {
       });
     }
 
-    order.status = 'delivered';
+    order.status = 'completed';
+    order.set('completedAt', new Date());
     await order.save();
     await order.populate('items.product', 'name version body');
 
     return res.json({
       success: true,
-      message: 'Customer order berhasil diubah menjadi delivered.',
+      message: 'Customer order berhasil diselesaikan dan diubah menjadi completed.',
       data: order,
     });
   } catch (error) {

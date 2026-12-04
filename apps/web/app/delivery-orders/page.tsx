@@ -11,7 +11,7 @@ import {
 } from '@/lib/api/deliveryOrders';
 import { useAuthStore } from '@/store/authStore';
 
-type DeliveryTab = 'fulfilled' | 'delivered' | 'completed';
+type DeliveryTab = 'fulfilled' | 'completed';
 const deliveryOrdersKey = ['delivery-orders', 'list'] as const;
 
 function customerName(order: CustomerOrder) {
@@ -61,20 +61,11 @@ export default function DeliveryOrdersPage() {
     () => orders.filter((order) => order.status === 'fulfilled'),
     [orders],
   );
-  const deliveredOrders = useMemo(
-    () => orders.filter((order) => order.status === 'delivered'),
-    [orders],
-  );
   const completedOrders = useMemo(
     () => orders.filter((order) => order.status === 'completed'),
     [orders],
   );
-  const visibleOrders =
-    tab === 'fulfilled'
-      ? fulfilledOrders
-      : tab === 'delivered'
-        ? deliveredOrders
-        : completedOrders;
+  const visibleOrders = tab === 'fulfilled' ? fulfilledOrders : completedOrders;
 
   function handleLogout() {
     logout();
@@ -131,7 +122,6 @@ export default function DeliveryOrdersPage() {
         <nav aria-label="Status pengiriman" className="flex gap-5 overflow-x-auto border-b border-slate-200 px-1">
           {([
             ['fulfilled', 'Fulfilled', fulfilledOrders.length],
-            ['delivered', 'Delivered', deliveredOrders.length],
             ['completed', 'Completed', completedOrders.length],
           ] as const).map(([value, label, count]) => (
             <button
@@ -174,8 +164,8 @@ export default function DeliveryOrdersPage() {
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-semibold text-slate-500">
                     <span>Packing: <span className="text-slate-800">{order.packagingCode || '-'}</span></span>
                     <span>Order: <span className="text-slate-800">{order.orderNumber || '-'}</span></span>
-                    <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${tab === 'fulfilled' ? 'bg-violet-100 text-violet-700' : tab === 'delivered' ? 'bg-blue-100 text-blue-700' : 'bg-green-100 text-green-700'}`}>
-                      {tab === 'fulfilled' ? 'Fulfilled' : tab === 'delivered' ? 'Delivered' : 'Completed'}
+                    <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${tab === 'fulfilled' ? 'bg-violet-100 text-violet-700' : 'bg-green-100 text-green-700'}`}>
+                      {tab === 'fulfilled' ? 'Fulfilled' : 'Completed'}
                     </span>
                   </div>
                   <h3 className="truncate text-sm font-bold text-[#101d3b]">{customerName(order)}</h3>
