@@ -50,6 +50,7 @@ export default function LoginPage() {
         'admin-produksi': '/admin-produksi',
         operator: '/operator',
         user: '/my-customer-orders',
+        delivery: '/delivery-orders',
       };
       const role = response.data.user.role;
       const destination = Object.prototype.hasOwnProperty.call(

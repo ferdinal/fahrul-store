@@ -74,6 +74,7 @@ import productionRequirementsRoutes from './routes/production-requirements.route
 import myCustomerOrdersRouter from './routes/my-customer-orders.routes.js';
 import operatorWorkRoutes from './routes/operator-work.routes.js';
 import productionPlanningRoutes from './routes/production-planning.routes.js';
+import deliveryOrdersRoutes from './routes/delivery-orders.routes.js';
 
 const app = express();
 
@@ -109,6 +110,7 @@ app.use('/api/inventory', inventoryRouter);
 // Customer orders
 app.use('/api/customer-orders', customerOrdersRouter);
 app.use('/api/my-customer-orders', myCustomerOrdersRouter);
+app.use('/api/delivery-orders', deliveryOrdersRoutes);
 
 // Operator workflow
 app.use('/api/operator-work', operatorWorkRoutes);

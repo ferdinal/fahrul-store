@@ -136,72 +136,108 @@ router.post('/import', upload.single('file'), async (req, res) => {
       });
     }
 
-    const session = await mongoose.startSession();
     const importId = new mongoose.Types.ObjectId();
     let movementsCreated = 0;
     let skippedAlreadyImported = 0;
     let imported = 0;
+    const transactionErrors: Array<{ rowNumber: number; message: string }> = [];
+    // Keep each transaction short. Large inventory sheets can contain over
+    // 1,000 products, which can exceed MongoDB's transaction lifetime when
+    // processed as one transaction.
+    const batchSize = 25;
 
-    try {
-      await session.withTransaction(async () => {
-        movementsCreated = 0;
-        skippedAlreadyImported = 0;
-        imported = 0;
+    for (let start = 0; start < resolvedRows.length; start += batchSize) {
+      const batch = resolvedRows.slice(start, start + batchSize);
+      const session = await mongoose.startSession();
+      let batchImported = 0;
+      let batchSkipped = 0;
+      let batchMovementsCreated = 0;
 
-        for (const row of resolvedRows) {
-          const previousInitialStockMovement = await StockMovementModel.exists({
-            referenceType: 'stock_import',
-            referenceItemId: row.product._id,
-          }).session(session);
+      try {
+        await session.withTransaction(async () => {
+          // withTransaction can retry its callback, so reset these counters
+          // every time the callback starts.
+          batchImported = 0;
+          batchSkipped = 0;
+          batchMovementsCreated = 0;
 
-          if (previousInitialStockMovement) {
-            skippedAlreadyImported += 1;
-            continue;
-          }
+          for (const row of batch) {
+            const previousInitialStockMovement = await StockMovementModel.exists({
+              referenceType: 'stock_import',
+              referenceItemId: row.product._id,
+            }).session(session);
 
-          await FinishedGoodsInventoryModel.findOneAndUpdate(
-            { product: row.product._id },
-            {
-              $set: {
-                quantity: row.stock,
-                allocatedQuantity: row.allocated,
-              },
-            },
-            { new: true, upsert: true, session, setDefaultsOnInsert: true },
-          );
+            if (previousInitialStockMovement) {
+              batchSkipped += 1;
+              continue;
+            }
 
-          await StockMovementModel.create(
-            [
+            await FinishedGoodsInventoryModel.findOneAndUpdate(
+              { product: row.product._id },
               {
-                product: row.product._id,
-                type: 'IN',
-                quantity: row.stock,
-                referenceType: 'stock_import',
-                referenceId: importId,
-                referenceItemId: row.product._id,
-                idempotencyKey: `stock-import-initial:${String(row.product._id)}`,
+                $set: {
+                  quantity: row.stock,
+                  allocatedQuantity: row.allocated,
+                },
               },
-            ],
-            { session },
-          );
-          movementsCreated += 1;
+              { new: true, upsert: true, session, setDefaultsOnInsert: true },
+            );
 
-          imported += 1;
+            await StockMovementModel.create(
+              [
+                {
+                  product: row.product._id,
+                  type: 'IN',
+                  quantity: row.stock,
+                  referenceType: 'stock_import',
+                  referenceId: importId,
+                  referenceItemId: row.product._id,
+                  idempotencyKey: `stock-import-initial:${String(row.product._id)}`,
+                },
+              ],
+              { session },
+            );
+            batchMovementsCreated += 1;
+            batchImported += 1;
+          }
+        });
+
+        imported += batchImported;
+        skippedAlreadyImported += batchSkipped;
+        movementsCreated += batchMovementsCreated;
+      } catch (error) {
+        const lastRow = batch[batch.length - 1];
+        console.error(
+          `POST /api/inventory/import transaction failed for rows ${batch[0]?.rowNumber}-${lastRow?.rowNumber}:`,
+          error,
+        );
+        for (const row of batch) {
+          transactionErrors.push({
+            rowNumber: row.rowNumber,
+            message:
+              error instanceof Error
+                ? error.message
+                : 'Transaksi database gagal.',
+          });
         }
-      });
-    } finally {
-      await session.endSession();
+      } finally {
+        await session.endSession();
+      }
     }
 
-    return res.json({
-      success: true,
-      message: 'Finished goods inventory berhasil dimigrasikan.',
+    return res.status(transactionErrors.length > 0 ? 207 : 200).json({
+      success: transactionErrors.length === 0,
+      message:
+        transactionErrors.length > 0
+          ? 'Import selesai sebagian. Baris yang gagal dapat dicoba ulang; baris yang sudah berhasil akan dilewati otomatis.'
+          : 'Finished goods inventory berhasil dimigrasikan.',
       data: {
         importId: importId.toString(),
         total: rows.length,
         imported,
         skippedAlreadyImported,
         movementsCreated,
+        errors: transactionErrors,
       },
     });
   } catch (error) {

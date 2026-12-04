@@ -542,6 +542,7 @@ export default function UsersPage() {
                   <option value="admin">Admin</option>
                   <option value="operator">Operator</option>
                   <option value="admin-produksi">Admin Produksi</option>
+                  <option value="delivery">Delivery</option>
                 </select>
               </div>
 
@@ -668,6 +669,7 @@ export default function UsersPage() {
                   <option value="admin">Admin</option>
                   <option value="operator">Operator</option>
                   <option value="admin-produksi">Admin Produksi</option>
+                  <option value="delivery">Delivery</option>
                 </select>
               </div>
 
