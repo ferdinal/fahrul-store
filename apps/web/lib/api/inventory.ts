@@ -20,7 +20,11 @@ export interface StockMovement {
   product: InventoryProduct;
   type: 'IN' | 'OUT';
   quantity: number;
-  referenceType: 'production_order';
+  referenceType:
+    | 'production_order'
+    | 'customer_order'
+    | 'stock_transfer'
+    | 'stock_import';
   referenceId: string;
   createdAt: string;
   updatedAt: string;

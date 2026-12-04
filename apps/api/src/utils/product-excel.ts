@@ -4,6 +4,11 @@ export interface ProductImportRow {
   version: string;
   body: string;
   rowNumber: number;
+  processCodes: string[];
+  workflow: Array<{
+    processCode: string;
+    sequence: number;
+  }>;
 }
 
 export function parseProductExcel(buffer: Buffer): ProductImportRow[] {
@@ -23,19 +28,63 @@ export function parseProductExcel(buffer: Buffer): ProductImportRow[] {
     throw new Error('Worksheet tidak ditemukan');
   }
 
-  const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(worksheet, {
+  const matrix = XLSX.utils.sheet_to_json<unknown[]>(worksheet, {
+    header: 1,
     defval: '',
   });
 
-  return rows.map((row, index) => {
-    const version = String(row.VERSI ?? row.Versi ?? row.version ?? '').trim();
+  const headers = (matrix[0] ?? []).map((value) =>
+    String(value ?? '').trim().toUpperCase(),
+  );
+  const versionIndex = Math.max(headers.indexOf('VERSION'), headers.indexOf('VERSI'));
+  const bodyIndex = headers.indexOf('BODY');
+  const ignoredHeaders = new Set(['PRODUCT', 'VERSION', 'VERSI', 'BODY', 'STATUS']);
+  const processColumns = headers
+    .map((code, index) => ({ code, index }))
+    .filter(({ code }) => code && !ignoredHeaders.has(code));
 
-    const body = String(row.BODY ?? row.Body ?? row.body ?? '').trim();
+  if (versionIndex < 0) {
+    throw new Error('Kolom VERSION wajib tersedia.');
+  }
+
+  if (processColumns.length === 0) {
+    throw new Error('Kolom proses workflow tidak ditemukan.');
+  }
+
+  return matrix.slice(1).flatMap((cells, index) => {
+    const version = String(cells[versionIndex] ?? '').trim();
+    const body = String(bodyIndex < 0 ? '' : cells[bodyIndex] ?? '').trim();
+
+    if (!version && !body && cells.every((value) => !String(value ?? '').trim())) {
+      return [];
+    }
+
+    const workflow: ProductImportRow['workflow'] = [];
+
+    for (const { code, index: columnIndex } of processColumns) {
+      const rawSequence = cells[columnIndex];
+
+      if (rawSequence === '' || rawSequence === null || rawSequence === undefined) {
+        continue;
+      }
+
+      const sequence = Number(rawSequence);
+
+      if (!Number.isInteger(sequence) || sequence < 1) {
+        throw new Error(
+          `Baris ${index + 2}, kolom ${code}: urutan proses harus angka bulat positif.`,
+        );
+      }
+
+      workflow.push({ processCode: code, sequence });
+    }
 
     return {
       version,
       body,
       rowNumber: index + 2,
+      processCodes: processColumns.map(({ code }) => code),
+      workflow,
     };
   });
 }

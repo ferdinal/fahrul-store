@@ -47,6 +47,8 @@ function movementLabel(referenceType?: string) {
       return 'Customer Order';
     case 'stock_transfer':
       return 'Transfer Stock';
+    case 'stock_import':
+      return 'Migrasi Stok Awal';
     default:
       return referenceType || 'Stock Movement';
   }

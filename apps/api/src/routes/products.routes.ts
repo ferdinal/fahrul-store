@@ -141,8 +141,12 @@ router.post(
       }
 
       let created = 0;
+      let updated = 0;
       let skipped = 0;
       let failed = 0;
+      let productsWithWorkflow = 0;
+      let processesCreated = 0;
+      let processesUpdated = 0;
 
       const errors: Array<{
         rowNumber: number;
@@ -150,10 +154,76 @@ router.post(
       }> = [];
 
       const seen = new Set<string>();
+      const productionProcesses = await ProductionProcessModel.find()
+        .select('_id code name active')
+        .lean();
+      const processByCode = new Map<string, (typeof productionProcesses)[number]>(
+        productionProcesses.map((process) => [
+          process.code.trim().toUpperCase(),
+          process,
+        ]),
+      );
+
+      // Siapkan master production process dari semua kolom proses di file,
+      // termasuk proses yang belum dipakai oleh product mana pun.
+      const processCodesInFile = new Set(
+        rows.flatMap((row) => row.processCodes.map((code) => code.trim().toUpperCase())),
+      );
+      const processNames: Record<string, string> = {
+        PRINT: 'Printing',
+        PAINT: 'Painting',
+        LINE: 'Lining',
+        EYE: 'Eye',
+        RESIN: 'Resin',
+      };
+
+      for (const code of processCodesInFile) {
+        const processName =
+          processNames[code] ??
+          code
+            .toLowerCase()
+            .replace(/\b\w/g, (character) => character.toUpperCase());
+        const existingProcess = processByCode.get(code);
+
+        if (existingProcess) {
+          if (
+            existingProcess.name !== processName ||
+            existingProcess.code !== code ||
+            !existingProcess.active
+          ) {
+            await ProductionProcessModel.findByIdAndUpdate(existingProcess._id, {
+              name: processName,
+              code,
+              active: true,
+            });
+            processByCode.set(code, {
+              ...existingProcess,
+              name: processName,
+              code,
+              active: true,
+            });
+            processesUpdated += 1;
+          }
+          continue;
+        }
+
+        const process = await ProductionProcessModel.create({
+          code,
+          name: processName,
+          description: '',
+          active: true,
+        });
+
+        processByCode.set(code, process.toObject());
+        processesCreated += 1;
+      }
 
       for (const row of rows) {
         try {
-          if (!row.version) {
+          const version = row.version.trim().toUpperCase();
+          const body = row.body.trim().toUpperCase();
+
+          if (!version) {
             failed += 1;
 
             errors.push({
@@ -164,7 +234,7 @@ router.post(
             continue;
           }
 
-          const key = `${row.version}::${row.body}`.toLowerCase();
+          const key = `${version}::${body}`;
 
           if (seen.has(key)) {
             skipped += 1;
@@ -174,25 +244,56 @@ router.post(
           seen.add(key);
 
           const existing = await ProductModel.findOne({
-            version: row.version,
-            body: row.body,
+            $expr: {
+              $and: [
+                { $eq: [{ $toUpper: { $ifNull: ['$version', ''] } }, version] },
+                { $eq: [{ $toUpper: { $ifNull: ['$body', ''] } }, body] },
+              ],
+            },
           });
 
+          const workflow = row.workflow.map((item) => {
+            const process = processByCode.get(item.processCode.toUpperCase());
+
+            if (!process) {
+              throw new Error(
+                `Production process dengan code ${item.processCode} tidak ditemukan.`,
+              );
+            }
+
+            return {
+              process: process._id,
+              sequence: item.sequence,
+            };
+          });
+
+          const sequences = workflow.map((item) => item.sequence);
+          if (new Set(sequences).size !== sequences.length) {
+            throw new Error('Nomor urutan workflow tidak boleh duplikat.');
+          }
+
           if (existing) {
-            skipped += 1;
+            existing.name = `${version} ${body}`.trim();
+            existing.version = version;
+            existing.body = body;
+            existing.workflow = workflow;
+            await existing.save();
+            updated += 1;
+            if (workflow.length > 0) productsWithWorkflow += 1;
             continue;
           }
 
-          const name = `${row.version} ${row.body}`.trim();
+          const name = `${version} ${body}`.trim();
 
           await ProductModel.create({
             name,
-            version: row.version,
-            body: row.body,
-            workflow: [],
+            version,
+            body,
+            workflow,
           });
 
           created += 1;
+          if (workflow.length > 0) productsWithWorkflow += 1;
         } catch (error) {
           failed += 1;
 
@@ -206,10 +307,14 @@ router.post(
 
       return res.json({
         success: true,
-        message: 'Master product berhasil diimport',
+        message: 'Product dan workflow berhasil diimport',
         data: {
           total: rows.length,
           created,
+          updated,
+          productsWithWorkflow,
+          processesCreated,
+          processesUpdated,
           skipped,
           failed,
           errors,

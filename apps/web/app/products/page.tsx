@@ -1,6 +1,6 @@
 'use client';
 
-import { FormEvent, useMemo, useState } from 'react';
+import { ChangeEvent, FormEvent, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useRouter } from 'next/navigation';
 import * as XLSX from 'xlsx';
@@ -11,6 +11,7 @@ import {
   createProduct,
   deleteProduct,
   getProducts,
+  importProducts,
   updateProduct,
   type Product,
 } from '@/lib/api/products';
@@ -95,24 +96,52 @@ export default function ProductsPage() {
       return;
     }
 
-    const exportData = filteredProducts.map((product) => ({
-      Name: product.name,
-      Version: product.version,
-      Body: product.body,
-    }));
+    const processSequence = new Map<string, number>([
+      ['EYE', Number.POSITIVE_INFINITY],
+      ['RESIN', Number.POSITIVE_INFINITY],
+    ]);
 
-    const worksheet = XLSX.utils.json_to_sheet(exportData);
+    for (const product of filteredProducts) {
+      for (const item of product.workflow ?? []) {
+        const code = item.process?.code?.trim().toUpperCase();
+        if (!code) continue;
+
+        const currentSequence = processSequence.get(code);
+        if (currentSequence === undefined || item.sequence < currentSequence) {
+          processSequence.set(code, item.sequence);
+        }
+      }
+    }
+
+    const processCodes = [...processSequence.keys()].sort((a, b) => {
+      const sequenceDifference = processSequence.get(a)! - processSequence.get(b)!;
+      return sequenceDifference || a.localeCompare(b);
+    });
+
+    const exportData = filteredProducts.map((product) => {
+      const row: Record<string, string | number> = {
+        PRODUCT: product.name,
+        VERSION: product.version,
+        BODY: product.body ?? '',
+      };
+
+      for (const item of product.workflow ?? []) {
+        const code = item.process?.code?.trim().toUpperCase();
+        if (code) row[code] = item.sequence;
+      }
+
+      return row;
+    });
+
+    const worksheet = XLSX.utils.json_to_sheet(exportData, {
+      header: ['PRODUCT', 'VERSION', 'BODY', ...processCodes],
+    });
 
     worksheet['!cols'] = [
-      {
-        wch: 35,
-      },
-      {
-        wch: 20,
-      },
-      {
-        wch: 35,
-      },
+      { wch: 35 },
+      { wch: 20 },
+      { wch: 35 },
+      ...processCodes.map(() => ({ wch: 12 })),
     ];
 
     const workbook = XLSX.utils.book_new();
@@ -145,6 +174,50 @@ export default function ProductsPage() {
     type: 'success' | 'error';
     message: string;
   } | null>(null);
+  const importInputRef = useRef<HTMLInputElement>(null);
+  const [importing, setImporting] = useState(false);
+  const [pendingImportFile, setPendingImportFile] = useState<File | null>(null);
+
+  function handleImportSelection(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+
+    if (!file) return;
+
+    setPendingImportFile(file);
+  }
+
+  async function confirmImport() {
+    const file = pendingImportFile;
+    if (!file) return;
+
+    setImporting(true);
+    setNotification(null);
+
+    try {
+      const result = await importProducts(file);
+      await queryClient.invalidateQueries({ queryKey: productKeys.list() });
+
+      const sampleErrors = result.errors
+        .slice(0, 3)
+        .map(({ rowNumber, message }) => `Baris ${rowNumber}: ${message}`)
+        .join(' · ');
+
+      setNotification({
+        type: result.failed > 0 ? 'error' : 'success',
+        message: `Impor selesai — ${result.processesCreated} proses dibuat, ${result.processesUpdated} proses diperbarui, ${result.created} product dibuat, ${result.updated} product diperbarui, ${result.skipped} dilewati, ${result.failed} gagal.${sampleErrors ? ` ${sampleErrors}` : ''}`,
+      });
+    } catch (error) {
+      setNotification({
+        type: 'error',
+        message:
+          error instanceof Error ? error.message : 'Gagal mengimport file.',
+      });
+    } finally {
+      setImporting(false);
+      setPendingImportFile(null);
+    }
+  }
 
   // =========================
   // Delete Product
@@ -358,6 +431,23 @@ export default function ProductsPage() {
           </div>
 
           <div className="flex flex-wrap gap-3">
+            <input
+              ref={importInputRef}
+              type="file"
+              accept=".xlsx,.xls"
+              className="hidden"
+              onChange={handleImportSelection}
+            />
+
+            <button
+              type="button"
+              onClick={() => importInputRef.current?.click()}
+              disabled={importing}
+              className="rounded-lg border border-purple-800/50 bg-purple-950/20 px-5 py-3 text-sm font-semibold text-purple-300 transition hover:bg-purple-950/40 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {importing ? 'Importing...' : 'Import Product + Workflow'}
+            </button>
+
             <button
               type="button"
               onClick={handleExportExcel}
@@ -701,6 +791,44 @@ export default function ProductsPage() {
                   {deleteProductMutation.isPending
                     ? 'Deleting...'
                     : 'Delete Product'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Import Confirmation Modal */}
+      {pendingImportFile && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 px-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl border border-purple-900/50 bg-[#0a1024] shadow-2xl shadow-black/50">
+            <div className="p-6">
+              <div className="mb-5 flex h-12 w-12 items-center justify-center rounded-full bg-purple-950 text-xl text-purple-300">
+                ?
+              </div>
+
+              <h3 className="text-lg font-bold text-white">Konfirmasi Import</h3>
+              <p className="mt-2 text-sm leading-6 text-gray-400">
+                Import file <span className="font-semibold text-white">{pendingImportFile.name}</span>?
+                {' '}Product dan workflow yang sudah ada akan diperbarui mengikuti isi file. Nilai Version dan Body akan dijadikan huruf besar.
+              </p>
+
+              <div className="mt-6 flex gap-3">
+                <button
+                  type="button"
+                  onClick={() => setPendingImportFile(null)}
+                  disabled={importing}
+                  className="flex-1 rounded-lg border border-gray-700 px-4 py-3 text-sm font-medium text-gray-300 transition hover:bg-gray-900 disabled:opacity-50"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  onClick={confirmImport}
+                  disabled={importing}
+                  className="flex-1 rounded-lg bg-purple-700 px-4 py-3 text-sm font-semibold text-white transition hover:bg-purple-600 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {importing ? 'Mengimpor...' : 'Ya, Import'}
                 </button>
               </div>
             </div>

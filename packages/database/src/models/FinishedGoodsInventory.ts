@@ -21,6 +21,11 @@ const finishedGoodsInventorySchema = new Schema(
       min: 0,
       default: 0,
     },
+
+    initialStockImportedAt: {
+      type: Date,
+      default: null,
+    },
   },
 
   {

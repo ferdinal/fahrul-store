@@ -21,11 +21,13 @@ export async function apiFetch<T>(
 ): Promise<T> {
   const token =
     typeof window !== 'undefined' ? useAuthStore.getState().accessToken : null;
+  const isFormData =
+    typeof FormData !== 'undefined' && options.body instanceof FormData;
 
   const response = await fetch(buildApiUrl(endpoint), {
     ...options,
     headers: {
-      'Content-Type': 'application/json',
+      ...(!isFormData ? { 'Content-Type': 'application/json' } : {}),
       ...(token
         ? {
             Authorization: `Bearer ${token}`,

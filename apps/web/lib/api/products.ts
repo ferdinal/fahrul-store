@@ -42,6 +42,18 @@ export interface UpdateProductWorkflowInput {
   }[];
 }
 
+export interface ProductImportResult {
+  total: number;
+  created: number;
+  updated: number;
+  productsWithWorkflow: number;
+  processesCreated: number;
+  processesUpdated: number;
+  skipped: number;
+  failed: number;
+  errors: Array<{ rowNumber: number; message: string }>;
+}
+
 interface ApiResponse<T> {
   success?: boolean;
   message?: string;
@@ -102,4 +114,20 @@ export async function deleteProduct(id: string): Promise<void> {
   await apiFetch<ApiResponse<null>>(`/api/products/${id}`, {
     method: 'DELETE',
   });
+}
+
+export async function importProducts(file: File): Promise<ProductImportResult> {
+  const formData = new FormData();
+  formData.append('file', file);
+
+  const response = await apiFetch<{
+    success: boolean;
+    message: string;
+    data: ProductImportResult;
+  }>('/api/products/import', {
+    method: 'POST',
+    body: formData,
+  });
+
+  return response.data;
 }

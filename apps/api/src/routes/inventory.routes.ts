@@ -1,14 +1,21 @@
 import mongoose from 'mongoose';
 import { Router, type Router as ExpressRouter } from 'express';
+import multer from 'multer';
 
 import {
   FinishedGoodsInventoryModel,
+  ProductModel,
   StockMovementModel,
 } from '@fahrul-store/database';
 
 import { authenticate, requireAdmin } from '../middlewares/auth.middleware.js';
+import { parseFinishedGoodsExcel } from '../utils/finished-goods-excel.js';
 
 const router: ExpressRouter = Router();
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 },
+});
 
 router.use(authenticate, requireAdmin);
 
@@ -28,6 +35,190 @@ router.get('/', async (_req, res) => {
     return res.status(500).json({
       success: false,
       message: 'Gagal mengambil inventory.',
+    });
+  }
+});
+
+/**
+ * POST /api/inventory/import
+ * One-time/manual migration import. Updates balances to the file's values and
+ * records only the physical stock delta as a stock movement.
+ */
+router.post('/import', upload.single('file'), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({
+        success: false,
+        message: 'File Excel wajib diupload dengan field "file".',
+      });
+    }
+
+    const fileName = req.file.originalname.toLowerCase();
+    if (!fileName.endsWith('.xlsx') && !fileName.endsWith('.xls')) {
+      return res.status(400).json({
+        success: false,
+        message: 'File harus berformat .xlsx atau .xls.',
+      });
+    }
+
+    const rows = parseFinishedGoodsExcel(req.file.buffer);
+    if (rows.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Excel tidak memiliki baris data inventory.',
+      });
+    }
+
+    const products = await ProductModel.find()
+      .select('_id name version body')
+      .lean();
+    const productByKey = new Map<string, (typeof products)[number]>();
+    const duplicateKeys = new Set<string>();
+
+    for (const product of products) {
+      const key = `${product.version.trim().toUpperCase()}::${(product.body ?? '').trim().toUpperCase()}`;
+      if (productByKey.has(key)) duplicateKeys.add(key);
+      else productByKey.set(key, product);
+    }
+
+    const seenRows = new Set<string>();
+    const errors: Array<{ rowNumber: number; message: string }> = [];
+    const resolvedRows: Array<{
+      rowNumber: number;
+      product: (typeof products)[number];
+      stock: number;
+      allocated: number;
+      available: number;
+    }> = [];
+
+    for (const row of rows) {
+      const key = `${row.version}::${row.body}`;
+      if (seenRows.has(key)) {
+        errors.push({
+          rowNumber: row.rowNumber,
+          message: 'Product muncul lebih dari sekali di file.',
+        });
+        continue;
+      }
+      seenRows.add(key);
+
+      if (duplicateKeys.has(key)) {
+        errors.push({
+          rowNumber: row.rowNumber,
+          message: `Product ${row.version} ${row.body} memiliki lebih dari satu record master.`,
+        });
+        continue;
+      }
+
+      const product = productByKey.get(key);
+      if (!product) {
+        errors.push({
+          rowNumber: row.rowNumber,
+          message: `Product ${row.version} ${row.body} belum ada di master product.`,
+        });
+        continue;
+      }
+
+      resolvedRows.push({
+        rowNumber: row.rowNumber,
+        product,
+        stock: row.stock,
+        allocated: row.allocated,
+        available: row.available,
+      });
+    }
+
+    if (errors.length > 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Import dibatalkan; perbaiki data yang bermasalah lalu coba lagi.',
+        data: { total: rows.length, imported: 0, errors },
+      });
+    }
+
+    const session = await mongoose.startSession();
+    const importId = new mongoose.Types.ObjectId();
+    let movementsCreated = 0;
+    let skippedAlreadyImported = 0;
+    let imported = 0;
+
+    try {
+      await session.withTransaction(async () => {
+        movementsCreated = 0;
+        skippedAlreadyImported = 0;
+        imported = 0;
+
+        for (const row of resolvedRows) {
+          const previousInitialStockMovement = await StockMovementModel.exists({
+            referenceType: 'stock_import',
+            referenceItemId: row.product._id,
+          }).session(session);
+          const currentInventory = await FinishedGoodsInventoryModel.findOne({
+            product: row.product._id,
+          }).session(session);
+
+          if (
+            previousInitialStockMovement ||
+            currentInventory?.initialStockImportedAt
+          ) {
+            skippedAlreadyImported += 1;
+            continue;
+          }
+
+          await FinishedGoodsInventoryModel.findOneAndUpdate(
+            { product: row.product._id },
+            {
+              $set: {
+                quantity: row.stock,
+                allocatedQuantity: row.allocated,
+                initialStockImportedAt: new Date(),
+              },
+            },
+            { new: true, upsert: true, session, setDefaultsOnInsert: true },
+          );
+
+          await StockMovementModel.create(
+            [
+              {
+                product: row.product._id,
+                type: 'IN',
+                quantity: row.stock,
+                referenceType: 'stock_import',
+                referenceId: importId,
+                referenceItemId: row.product._id,
+                idempotencyKey: `stock-import-initial:${String(row.product._id)}`,
+              },
+            ],
+            { session },
+          );
+          movementsCreated += 1;
+
+          imported += 1;
+        }
+      });
+    } finally {
+      await session.endSession();
+    }
+
+    return res.json({
+      success: true,
+      message: 'Finished goods inventory berhasil dimigrasikan.',
+      data: {
+        importId: importId.toString(),
+        total: rows.length,
+        imported,
+        skippedAlreadyImported,
+        movementsCreated,
+      },
+    });
+  } catch (error) {
+    console.error('POST /api/inventory/import error:', error);
+    return res.status(400).json({
+      success: false,
+      message:
+        error instanceof Error
+          ? error.message
+          : 'Gagal mengimport finished goods inventory.',
     });
   }
 });

@@ -17,12 +17,32 @@ const stockMovementSchema = new Schema(
     quantity: {
       type: Number,
       required: true,
-      min: 1,
+      min: 0,
+      validate: {
+        validator: function (
+          this: { referenceType?: string; type?: string },
+          value: number,
+        ) {
+          return (
+            value > 0 ||
+            (value === 0 &&
+              this.referenceType === 'stock_import' &&
+              this.type === 'IN')
+          );
+        },
+        message:
+          'Quantity movement harus lebih dari 0, kecuali IN untuk stock import awal.',
+      },
     },
 
     referenceType: {
       type: String,
-      enum: ['production_order', 'customer_order', 'stock_transfer'],
+      enum: [
+        'production_order',
+        'customer_order',
+        'stock_transfer',
+        'stock_import',
+      ],
       required: true,
     },
 
