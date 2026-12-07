@@ -1,8 +1,12 @@
 import { Router, type Router as ExpressRouter } from 'express';
-import { Types } from 'mongoose';
+import mongoose, { Types } from 'mongoose';
 import { z } from 'zod';
 
-import { ProductionOrderModel, User } from '@fahrul-store/database';
+import {
+  ProductionLotModel,
+  ProductionOrderModel,
+  User,
+} from '@fahrul-store/database';
 import {
   authenticate,
   type AuthRequest,
@@ -44,7 +48,7 @@ const assignmentSchema = z
           })
           .strict(),
       )
-      .min(1, 'Pilih minimal satu Operator untuk tim produksi.')
+      .min(1, 'Pilih minimal satu Operator penerima lot.')
       .max(50)
       .refine(
         (items) =>
@@ -62,13 +66,17 @@ function hasPlanningAccess(req: AuthRequest): boolean {
 }
 
 function getAssignedQuantity(assignments: AssignmentLike[] = []): number {
-  // Beberapa Operator adalah satu tim yang menerima kuantitas PO yang sama.
-  // Karena itu kuantitas tim dihitung satu kali, bukan dijumlahkan per anggota.
-  return assignments.reduce(
+  const linkedQuantity = assignments
+    .filter((assignment) => (assignment as AssignmentLike & { lotId?: unknown }).lotId)
+    .reduce((total, assignment) => total + Math.max(0, Number(assignment.quantity ?? 0)), 0);
+  const legacyQuantity = assignments
+    .filter((assignment) => !(assignment as AssignmentLike & { lotId?: unknown }).lotId)
+    .reduce(
     (maximum, assignment) =>
       Math.max(maximum, Math.max(0, Number(assignment.quantity ?? 0))),
     0,
   );
+  return linkedQuantity + legacyQuantity;
 }
 
 router.use(authenticate);
@@ -206,18 +214,10 @@ router.post('/orders/:orderId/assignments', async (req, res) => {
     const operatorIds = requestedAssignments.map(
       (assignment) => assignment.operatorId,
     );
-    const teamQuantity = requestedAssignments[0]?.quantity ?? 0;
-    const quantitiesAreConsistent = requestedAssignments.every(
-      (assignment) => assignment.quantity === teamQuantity,
+    const teamQuantity = requestedAssignments.reduce(
+      (total, assignment) => total + assignment.quantity,
+      0,
     );
-
-    if (!quantitiesAreConsistent) {
-      res.status(400).json({
-        success: false,
-        message: 'Semua anggota tim harus menerima kuantitas PO yang sama.',
-      });
-      return;
-    }
 
     const authReq = req as AuthRequest;
     const assignedBy = authReq.user?.userId;
@@ -300,27 +300,102 @@ router.post('/orders/:orderId/assignments', async (req, res) => {
     if (teamQuantity !== remainingQuantity) {
       res.status(409).json({
         success: false,
-        message: `Tim harus menerima seluruh kuantitas yang tersisa (${remainingQuantity} unit). Muat ulang data lalu coba lagi.`,
+        message: `Jumlah alokasi Operator harus sama dengan seluruh kuantitas tersisa (${remainingQuantity} unit).`,
         data: { assignedQuantity, remainingQuantity, teamQuantity },
       });
       return;
     }
 
-    const now = new Date();
-    for (const assignment of requestedAssignments) {
-      stepData.assignments.push({
-        assignedBy: new Types.ObjectId(assignedBy),
-        assignedOperator: new Types.ObjectId(assignment.operatorId),
-        quantity: assignment.quantity,
-        assignedAt: now,
-      } as any);
-    }
+    const session = await mongoose.startSession();
+    try {
+      await session.withTransaction(async () => {
+        const currentOrder = await ProductionOrderModel.findById(orderId).session(
+          session,
+        );
+        if (!currentOrder)
+          throw Object.assign(new Error('Production Order tidak ditemukan.'), {
+            status: 404,
+          });
+        const currentStep = currentOrder.steps.find(
+          (item) => String(item._id) === stepId,
+        ) as unknown as StepLike | undefined;
+        if (!currentStep)
+          throw Object.assign(new Error('Production step tidak ditemukan.'), {
+            status: 404,
+          });
+        if (currentStep.ownerOperator)
+          throw Object.assign(
+            new Error('Proses sudah diklaim Operator.'),
+            { status: 409 },
+          );
 
-    await order.save();
+        const rootLot = await ProductionLotModel.findOne({
+          productionOrder: currentOrder._id,
+          sourceStepId: null,
+          sourceResult: null,
+          assignedOperator: null,
+          status: 'active',
+          availableQuantity: { $gte: teamQuantity },
+        }).session(session);
+        if (!rootLot)
+          throw Object.assign(
+            new Error('Lot awal tidak memiliki jumlah tersedia yang cukup untuk dialokasikan.'),
+            { status: 409 },
+          );
+
+        const decremented = await ProductionLotModel.updateOne(
+          {
+            _id: rootLot._id,
+            availableQuantity: { $gte: teamQuantity },
+          },
+          { $inc: { availableQuantity: -teamQuantity } },
+          { session },
+        );
+        if (decremented.modifiedCount !== 1)
+          throw Object.assign(
+            new Error('Jumlah lot awal berubah. Muat ulang lalu coba lagi.'),
+            { status: 409 },
+          );
+
+        const now = new Date();
+        for (const assignment of requestedAssignments) {
+          const lot = new ProductionLotModel({
+            productionOrder: currentOrder._id,
+            product: currentOrder.product,
+            lotCode: `${currentOrder.orderNumber}-A-${assignment.operatorId}-${new Types.ObjectId().toString().slice(-6)}`,
+            parentLot: rootLot._id,
+            sourceStepId: null,
+            sourceResult: null,
+            assignedOperator: new Types.ObjectId(assignment.operatorId),
+            quantity: assignment.quantity,
+            availableQuantity: assignment.quantity,
+            status: 'active',
+            notes: '',
+          });
+          await lot.save({ session });
+          currentStep.assignments.push({
+            assignedBy: new Types.ObjectId(assignedBy),
+            assignedOperator: new Types.ObjectId(assignment.operatorId),
+            lotId: lot._id,
+            quantity: assignment.quantity,
+            assignedAt: now,
+          } as any);
+        }
+        await currentOrder.save({ session });
+      });
+    } catch (error) {
+      const err = error as Error & { status?: number };
+      return res.status(err.status ?? 500).json({
+        success: false,
+        message: err.message || 'Gagal melakukan assignment.',
+      });
+    } finally {
+      await session.endSession();
+    }
 
     res.status(201).json({
       success: true,
-      message: 'Assignment berhasil dibuat.',
+        message: 'Lot berhasil dialokasikan kepada Operator.',
       data: {
         orderId: String(order._id),
         stepId: String(step._id),

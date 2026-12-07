@@ -214,23 +214,64 @@ router.get('/available', async (req: AuthRequest, res) => {
           (assignment: AnyRecord) =>
             String(assignment.assignedOperator ?? '') !== operatorId,
         );
-        const hasTransferForStep =
-          !assignedToAnotherOperator &&
-          (await hasIncomingTransferForStep(order._id, step, operatorId));
+        const hasTransferForStep = await hasIncomingTransferForStep(
+          order._id,
+          step,
+          operatorId,
+        );
+        const assignedLotIds = new Set(
+          (step.assignments ?? [])
+            .filter(
+              (assignment: AnyRecord) =>
+                String(assignment.assignedOperator ?? '') === operatorId &&
+                assignment.lotId,
+            )
+            .map((assignment: AnyRecord) => String(assignment.lotId)),
+        );
+        const hasAssignedLot = assignedLotIds.size > 0;
         if (
-          ['completed', 'cancelled'].includes(String(step.status)) ||
-          step.ownerOperator != null ||
-          (assignedToAnotherOperator && !assignedToCurrentOperator)
+          step.status === 'cancelled' ||
+          (step.status === 'completed' && !hasTransferForStep) ||
+          (step.ownerOperator != null &&
+            String(step.ownerOperator) !== operatorId &&
+            !hasTransferForStep &&
+            !hasAssignedLot) ||
+          (assignedToAnotherOperator &&
+            !assignedToCurrentOperator &&
+            !hasTransferForStep)
         )
           continue;
 
-        const lots = (await ProductionLotModel.find(
+        let lots = (await ProductionLotModel.find(
           stepInputLotQuery(order._id, step),
         )
           .select(
-            '_id lotCode availableQuantity quantity sourceStepId status sourceResult',
+            '_id lotCode availableQuantity quantity sourceStepId status sourceResult assignedOperator',
           )
           .lean()) as AnyRecord[];
+        if (hasTransferForStep) {
+          const incomingLots = (await ProductionTransferModel.find({
+            productionOrder: order._id,
+            assignedOperator: oid(operatorId),
+            targetStepId: null,
+          })
+            .select('targetLot')
+            .lean()) as AnyRecord[];
+          const incomingLotIds = new Set(
+            incomingLots.map((transfer) => String(transfer.targetLot)),
+          );
+          lots = lots.filter(
+            (lot) =>
+              String(lot.assignedOperator ?? '') === operatorId ||
+              incomingLotIds.has(String(lot._id)),
+          );
+        } else if (hasAssignedLot) {
+          lots = lots.filter(
+            (lot) =>
+              assignedLotIds.has(String(lot._id)) ||
+              String(lot.assignedOperator ?? '') === operatorId,
+          );
+        }
 
         const availableQuantity = lots.reduce(
           (sum, lot) => sum + Number(lot.availableQuantity ?? 0),
@@ -239,13 +280,18 @@ router.get('/available', async (req: AuthRequest, res) => {
         let canStart = true;
         let blockedReason = '';
 
-        if (step.ownerOperator != null) {
+        const ownsSeparateAssignedLot =
+          hasAssignedLot && String(step.ownerOperator ?? '') !== operatorId;
+        if (step.ownerOperator != null && !ownsSeparateAssignedLot) {
           canStart = false;
           blockedReason =
             String(step.ownerOperator) === operatorId
               ? 'Proses sudah menjadi tanggung jawab Anda.'
               : 'Proses sudah diambil operator lain.';
-        } else if (!['planned', 'partially_completed'].includes(step.status)) {
+        } else if (
+          !['planned', 'partially_completed'].includes(step.status) &&
+          !(ownsSeparateAssignedLot && step.status === 'in_progress')
+        ) {
           canStart = false;
           blockedReason =
             step.status === 'completed'
@@ -286,12 +332,20 @@ router.get('/available', async (req: AuthRequest, res) => {
           order: serializeOrder(order),
           step: serializeStep(step),
           inputLots: lots,
+          assignedQuantity: lots.reduce(
+            (sum, lot) => sum + Number(lot.quantity ?? 0),
+            0,
+          ),
           availableQuantity,
           canStart,
           blockedReason,
           canClaim:
-            ['planned', 'partially_completed'].includes(String(step.status)) &&
-            (!assignedToAnotherOperator || assignedToCurrentOperator),
+            (['planned', 'partially_completed'].includes(String(step.status)) ||
+              hasTransferForStep ||
+              (hasAssignedLot && step.status === 'in_progress')) &&
+            (!assignedToAnotherOperator ||
+              assignedToCurrentOperator ||
+              hasTransferForStep),
           showInNew: assignedToCurrentOperator || hasTransferForStep,
         });
       }
@@ -329,7 +383,10 @@ router.get('/mine', async (req: AuthRequest, res) => {
 
   try {
     const orders = (await ProductionOrderModel.find({
-      'steps.ownerOperator': oid(operatorId),
+      $or: [
+        { 'steps.ownerOperator': oid(operatorId) },
+        { 'steps.assignments.assignedOperator': oid(operatorId) },
+      ],
       status: { $nin: ['cancelled'] },
     })
       .populate('product', 'name')
@@ -339,13 +396,41 @@ router.get('/mine', async (req: AuthRequest, res) => {
     const data: AnyRecord[] = [];
     for (const order of orders) {
       for (const step of (order.steps ?? []) as AnyRecord[]) {
-        if (String(step.ownerOperator ?? '') !== operatorId) continue;
+        const ownsStep = String(step.ownerOperator ?? '') === operatorId;
+        const operatorAssignments = (step.assignments ?? []).filter(
+          (assignment: AnyRecord) =>
+            String(assignment.assignedOperator ?? '') === operatorId,
+        );
+        if (!ownsStep && operatorAssignments.length === 0) continue;
 
-        const inputLots = (await ProductionLotModel.find(
-          stepInputLotQuery(order._id, step),
+        const inputLotHistoryQuery = stepInputLotQuery(order._id, step);
+        delete inputLotHistoryQuery.availableQuantity;
+        const allInputLots = (await ProductionLotModel.find(
+          inputLotHistoryQuery,
         )
-          .select('_id lotCode availableQuantity quantity sourceStepId status')
+          .select('_id lotCode availableQuantity quantity sourceStepId status assignedOperator')
           .lean()) as AnyRecord[];
+        const assignedLotIds = new Set(
+          operatorAssignments
+            .map((assignment: AnyRecord) => String(assignment.lotId ?? ''))
+            .filter(Boolean),
+        );
+        const inputLots = allInputLots.filter(
+          (lot) =>
+            assignedLotIds.has(String(lot._id)) ||
+            String(lot.assignedOperator ?? '') === operatorId ||
+            (ownsStep && lot.assignedOperator == null),
+        );
+        const assignedQuantity = operatorAssignments.length
+          ? operatorAssignments.reduce(
+              (sum: number, assignment: AnyRecord) =>
+                sum + Number(assignment.quantity ?? 0),
+              0,
+            )
+          : inputLots.reduce(
+              (sum, lot) => sum + Number(lot.quantity ?? 0),
+              0,
+            );
         const [transferredTargetLotIds, transferTotals] = await Promise.all([
           ProductionTransferModel.distinct('targetLot', {
             productionOrder: order._id,
@@ -374,10 +459,18 @@ router.get('/mine', async (req: AuthRequest, res) => {
           sourceStepId: step._id,
           sourceResult: { $ne: null },
           status: 'active',
+          ...(ownsStep
+            ? {
+                $or: [
+                  { assignedOperator: oid(operatorId) },
+                  { assignedOperator: null },
+                ],
+              }
+            : { assignedOperator: oid(operatorId) }),
           _id: { $nin: transferredTargetLotIds },
         })
           .select(
-            '_id lotCode availableQuantity quantity sourceStepId status sourceResult',
+            '_id lotCode availableQuantity quantity sourceStepId status sourceResult assignedOperator',
           )
           .lean()) as AnyRecord[];
         const transferredQuantityByLot = new Map<string, number>(
@@ -401,6 +494,7 @@ router.get('/mine', async (req: AuthRequest, res) => {
           order: serializeOrder(order),
           step: serializeStep(step),
           inputLots,
+          assignedQuantity,
           availableQuantity: inputLots.reduce(
             (sum, lot) => sum + Number(lot.availableQuantity ?? 0),
             0,
@@ -473,7 +567,13 @@ router.post(
         });
       }
 
-      if (String(step.ownerOperator ?? '') === operatorId) {
+        const hasAssignedLot = (step.assignments ?? []).some(
+          (assignment: AnyRecord) =>
+            String(assignment.assignedOperator ?? '') === operatorId &&
+            Boolean(assignment.lotId),
+        );
+
+        if (String(step.ownerOperator ?? '') === operatorId) {
         return res.status(409).json({
           success: false,
           message:
@@ -481,14 +581,21 @@ router.post(
         });
       }
 
-      if (step.ownerOperator != null) {
+      const isParallelLotClaim =
+        step.ownerOperator != null &&
+        String(step.ownerOperator) !== operatorId &&
+        hasAssignedLot;
+      if (step.ownerOperator != null && !isParallelLotClaim) {
         return res.status(409).json({
           success: false,
           message: 'Proses sudah dimiliki Operator lain.',
         });
       }
 
-      if (!['planned', 'partially_completed'].includes(step.status)) {
+      if (
+        !['planned', 'partially_completed'].includes(step.status) &&
+        !(isParallelLotClaim && step.status === 'in_progress')
+      ) {
         return res.status(409).json({
           success: false,
           message: 'Status proses tidak dapat dimulai.',
@@ -531,14 +638,20 @@ router.post(
           steps: {
             $elemMatch: {
               _id: oid(stepId),
-              ownerOperator: null,
-              status: { $in: ['planned', 'partially_completed'] },
+              ...(isParallelLotClaim
+                ? { ownerOperator: oid(String(step.ownerOperator)) }
+                : { ownerOperator: null }),
+              status: isParallelLotClaim
+                ? 'in_progress'
+                : { $in: ['planned', 'partially_completed'] },
             },
           },
         },
         {
           $set: {
-            'steps.$[target].ownerOperator': oid(operatorId),
+            ...(isParallelLotClaim
+              ? {}
+              : { 'steps.$[target].ownerOperator': oid(operatorId) }),
             'steps.$[target].claimedAt': now,
             'steps.$[target].startedAt': now,
             'steps.$[target].status': 'in_progress',
@@ -552,8 +665,12 @@ router.post(
           arrayFilters: [
             {
               'target._id': oid(stepId),
-              'target.ownerOperator': null,
-              'target.status': { $in: ['planned', 'partially_completed'] },
+              ...(isParallelLotClaim
+                ? { 'target.ownerOperator': oid(String(step.ownerOperator)) }
+                : { 'target.ownerOperator': null }),
+              'target.status': isParallelLotClaim
+                ? 'in_progress'
+                : { $in: ['planned', 'partially_completed'] },
             },
           ],
         },
@@ -679,16 +796,6 @@ router.post(
         const isProductionAdmin = req.user?.role === 'admin-produksi';
 
         if (
-          !isProductionAdmin &&
-          String(sourceStep.ownerOperator ?? '') !== operatorId
-        ) {
-          throw httpError(
-            403,
-            'Hanya pemilik proses sumber yang dapat mentransfer barang.',
-          );
-        }
-
-        if (
           !['completed', 'partially_completed'].includes(
             String(sourceStep.status),
           )
@@ -758,6 +865,16 @@ router.post(
             'Lot sumber aktif tidak ditemukan, bukan lot input/keluaran proses ini, atau bukan milik Production Order ini.',
           );
         }
+        if (
+          !isProductionAdmin &&
+          String(sourceStep.ownerOperator ?? '') !== operatorId &&
+          String(sourceLot.assignedOperator ?? '') !== operatorId
+        ) {
+          throw httpError(
+            403,
+            'Operator hanya dapat mentransfer proses miliknya atau lot keluaran yang ditugaskan kepadanya.',
+          );
+        }
 
         const decremented = await ProductionLotModel.updateOne(
           {
@@ -800,6 +917,7 @@ router.post(
           const targetLot = new ProductionLotModel({
             productionOrder: order._id,
             product: order.product,
+            assignedOperator: oid(recipientId),
             lotCode:
               `${String(order.orderNumber).replace(/[^a-zA-Z0-9_-]/g, '-')}-T-${safeKey}`.slice(
                 0,
@@ -849,6 +967,7 @@ router.post(
             matchingActiveStep.assignments.push({
               assignedBy: oid(operatorId),
               assignedOperator: oid(recipientId),
+              lotId: targetLot._id,
               quantity: recipientQuantity,
               sourceTransfer: transfer._id,
               assignedAt: new Date(),
@@ -966,13 +1085,7 @@ router.get('/incoming-transfers', async (req: AuthRequest, res) => {
       const sourceStep = steps.find(
         (step) => String(step._id) === String(transfer.sourceStepId),
       );
-      if (
-        !sourceStep ||
-        !['completed', 'partially_completed'].includes(
-          String(sourceStep.status),
-        )
-      )
-        continue;
+      if (!sourceStep) continue;
       const transferLot = (await ProductionLotModel.findOne({
         _id: transfer.targetLot,
         productionOrder: order._id,
@@ -983,20 +1096,33 @@ router.get('/incoming-transfers', async (req: AuthRequest, res) => {
       }).lean()) as AnyRecord | null;
       // Sembunyikan transfer lama yang dibuat dari input/root lot, bukan hasil proses.
       if (!transferLot) continue;
+      const sender = (await User.findById(transfer.transferredBy)
+        .select('_id username')
+        .lean()) as AnyRecord | null;
       const eligibleSteps: AnyRecord[] = [];
 
       for (const step of steps) {
         if (String(step._id) === String(transfer.sourceStepId)) continue;
         const ownedByOperator =
           String(step.ownerOperator ?? '') === operatorId;
+        const lotAssignedToOperator =
+          String(transfer.assignedOperator ?? '') === operatorId;
         if (
           !['planned', 'partially_completed'].includes(step.status) &&
-          !(ownedByOperator && step.status === 'in_progress')
+          !(ownedByOperator && step.status === 'in_progress') &&
+          !(lotAssignedToOperator &&
+            ['in_progress', 'completed'].includes(step.status))
         )
           continue;
-        if (step.ownerOperator != null && !ownedByOperator) continue;
+        if (
+          step.ownerOperator != null &&
+          !ownedByOperator &&
+          !lotAssignedToOperator
+        )
+          continue;
         if (
           !ownedByOperator &&
+          !lotAssignedToOperator &&
           (step.assignments ?? []).some(
             (assignment: AnyRecord) =>
               String(assignment.assignedOperator ?? '') !== operatorId,
@@ -1025,13 +1151,15 @@ router.get('/incoming-transfers', async (req: AuthRequest, res) => {
           );
           if (
             !dependencyStep ||
-            !['completed', 'partially_completed'].includes(
-              String(dependencyStep.status),
-            )
+            (dependencyId !== String(transfer.sourceStepId) &&
+              !['completed', 'partially_completed'].includes(
+                String(dependencyStep.status),
+              ))
           ) {
             allDependenciesAvailable = false;
             break;
           }
+          if (dependencyId === String(transfer.sourceStepId)) continue;
           const dependencyLot = await ProductionLotModel.exists({
             productionOrder: order._id,
             sourceStepId: oid(dependencyId),
@@ -1048,7 +1176,11 @@ router.get('/incoming-transfers', async (req: AuthRequest, res) => {
       }
 
       data.push({
-        transfer,
+        transfer: {
+          ...transfer,
+          senderName: sender?.username ?? 'Operator',
+          lotName: `${sender?.username ?? 'Operator'}-${Number(transfer.quantity ?? 0)}pcs`,
+        },
         order: serializeOrder(order),
         sourceStep: sourceStep ? serializeStep(sourceStep) : null,
         eligibleSteps,
@@ -1127,15 +1259,10 @@ router.post(
         const sourceStep = steps.find(
           (step) => String(step._id) === sourceStepId,
         );
-        if (
-          !sourceStep ||
-          !['completed', 'partially_completed'].includes(
-            String(sourceStep.status),
-          )
-        ) {
+        if (!sourceStep) {
           throw httpError(
             409,
-            'Proses sumber harus memiliki hasil yang sudah dicatat sebelum transfer dipilih.',
+            'Proses sumber transfer tidak ditemukan pada Production Order.',
           );
         }
         const targetLot = await ProductionLotModel.findOne({
@@ -1143,6 +1270,7 @@ router.post(
           productionOrder: order._id,
           sourceStepId: sourceStep._id,
           sourceResult: { $ne: null },
+          assignedOperator: oid(operatorId),
           status: 'active',
           availableQuantity: { $gt: 0 },
         }).session(session);
@@ -1151,6 +1279,12 @@ router.post(
             409,
             'Lot transfer tidak memiliki kuantitas tersedia.',
           );
+        if (targetLot.assignedOperator == null) {
+          targetLot.assignedOperator = oid(operatorId);
+          await targetLot.save({ session });
+        } else if (String(targetLot.assignedOperator) !== operatorId) {
+          throw httpError(403, 'Lot ini ditugaskan kepada Operator lain.');
+        }
 
         for (const stepId of uniqueStepIds) {
           const step = steps.find((item) => String(item._id) === stepId);
@@ -1161,29 +1295,26 @@ router.post(
             );
           const alreadyOwnedByOperator =
             String(step.ownerOperator ?? '') === operatorId;
+          const transferLotIsAssigned =
+            String(transfer.assignedOperator ?? '') === operatorId;
           if (
             !['planned', 'partially_completed'].includes(step.status) &&
-            !(alreadyOwnedByOperator && step.status === 'in_progress')
+            !(alreadyOwnedByOperator && step.status === 'in_progress') &&
+            !(transferLotIsAssigned &&
+              ['in_progress', 'completed'].includes(step.status))
           )
             throw httpError(
               409,
               `Proses ${step.processName ?? stepId} tidak dapat dipilih karena statusnya ${step.status}.`,
             );
-          if (step.ownerOperator != null && !alreadyOwnedByOperator)
-            throw httpError(
-              409,
-              `Proses ${step.processName ?? stepId} sudah diklaim dan tidak dapat dipilih ulang.`,
-            );
           if (
+            step.ownerOperator != null &&
             !alreadyOwnedByOperator &&
-            (step.assignments ?? []).some(
-              (assignment: AnyRecord) =>
-                String(assignment.assignedOperator ?? '') !== operatorId,
-            )
+            !transferLotIsAssigned
           )
             throw httpError(
               409,
-              `Proses ${step.processName ?? stepId} sudah ditugaskan ke operator lain.`,
+              `Proses ${step.processName ?? stepId} sudah diklaim dan tidak dapat dipilih ulang.`,
             );
           if (
             !(step.dependsOn ?? []).some(
@@ -1211,15 +1342,17 @@ router.post(
             );
             if (
               !dependencyStep ||
-              !['completed', 'partially_completed'].includes(
-                String(dependencyStep.status),
-              )
+              (dependencyId !== sourceStepId &&
+                !['completed', 'partially_completed'].includes(
+                  String(dependencyStep.status),
+                ))
             ) {
               throw httpError(
                 409,
                 `Dependensi proses ${step.processName ?? stepId} belum selesai.`,
               );
             }
+            if (dependencyId === sourceStepId) continue;
             const dependencyLot = await ProductionLotModel.exists({
               productionOrder: order._id,
               sourceStepId: oid(dependencyId),
@@ -1246,6 +1379,7 @@ router.post(
             step.assignments.push({
               assignedBy: transfer.transferredBy,
               assignedOperator: oid(operatorId),
+              lotId: targetLot._id,
               quantity: Number(transfer.quantity),
               sourceTransfer: transfer._id,
               assignedAt: new Date(),
@@ -1259,6 +1393,9 @@ router.post(
             step.claimedAt = new Date();
             step.startedAt ??= new Date();
             step.status = 'in_progress';
+          } else if (step.status === 'completed') {
+            step.status = 'partially_completed';
+            step.completedAt = null;
           }
         }
 
@@ -1318,6 +1455,7 @@ router.post(
             matchingStep.assignments.push({
               assignedBy: pendingTransfer.transferredBy,
               assignedOperator: oid(operatorId),
+              lotId: pendingTransfer.targetLot,
               quantity: Number(pendingTransfer.quantity),
               sourceTransfer: pendingTransfer._id,
               assignedAt: new Date(),
@@ -1356,6 +1494,157 @@ router.post(
     }
   },
 );
+
+// GET /orders/:orderId/steps/:stepId/transfer-history
+router.get('/orders/:orderId/steps/:stepId/transfer-history', async (req: AuthRequest, res) => {
+  const operatorId = req.user?.userId;
+  const orderId = String(req.params.orderId ?? '');
+  const stepId = String(req.params.stepId ?? '');
+  if (!operatorId || !mongoose.isValidObjectId(operatorId)) {
+    return res.status(401).json({ success: false, message: 'Operator tidak valid.' });
+  }
+  if (!mongoose.isValidObjectId(orderId)) {
+    return res.status(400).json({ success: false, message: 'ID Production Order tidak valid.' });
+  }
+  if (!mongoose.isValidObjectId(stepId)) {
+    return res.status(400).json({ success: false, message: 'ID proses tidak valid.' });
+  }
+
+  try {
+    const order = (await ProductionOrderModel.findById(orderId).lean()) as AnyRecord | null;
+    if (!order) {
+      return res.status(404).json({ success: false, message: 'Production Order tidak ditemukan.' });
+    }
+    const steps: AnyRecord[] = order.steps ?? [];
+    const step = steps.find((item) => String(item._id) === stepId);
+    if (!step) {
+      return res.status(404).json({ success: false, message: 'Proses tidak ditemukan.' });
+    }
+    const assignments = (step.assignments ?? []).filter(
+      (assignment: AnyRecord) =>
+        String(assignment.assignedOperator ?? '') === operatorId &&
+        Boolean(assignment.lotId),
+    ) as AnyRecord[];
+    if (
+      String(step.ownerOperator ?? '') !== operatorId &&
+      assignments.length === 0
+    ) {
+      return res.status(403).json({ success: false, message: 'Anda tidak memiliki akses ke riwayat proses ini.' });
+    }
+
+    const outgoingTransfers = (await ProductionTransferModel.find({
+      productionOrder: order._id,
+      sourceStepId: step._id,
+      transferredBy: oid(operatorId),
+    })
+      .sort({ transferredAt: 1, createdAt: 1 })
+      .lean()) as AnyRecord[];
+    const assignmentLotIds = assignments.map((item) => item.lotId);
+    const assignmentTransferIds = assignments
+      .map((item) => item.sourceTransfer)
+      .filter(Boolean);
+    const incomingTransfers = (await ProductionTransferModel.find({
+      productionOrder: order._id,
+      $or: [
+        { _id: { $in: assignmentTransferIds } },
+        { targetLot: { $in: assignmentLotIds } },
+      ],
+    })
+      .sort({ transferredAt: 1, createdAt: 1 })
+      .lean()) as AnyRecord[];
+    const transfers = [
+      ...new Map(
+        [...incomingTransfers, ...outgoingTransfers].map((item) => [String(item._id), item]),
+      ).values(),
+    ];
+    const transferById = new Map(transfers.map((item) => [String(item._id), item]));
+    const transferByLot = new Map(transfers.map((item) => [String(item.targetLot), item]));
+    const relevantLotIds = [
+      ...assignmentLotIds,
+      ...outgoingTransfers.map((item) => item.targetLot),
+    ];
+    const lots = (await ProductionLotModel.find({ _id: { $in: relevantLotIds } })
+      .select('_id lotCode quantity')
+      .lean()) as AnyRecord[];
+    const lotById = new Map(lots.map((lot) => [String(lot._id), lot]));
+    const userIds = new Set<string>();
+    if (step.ownerOperator) userIds.add(String(step.ownerOperator));
+    for (const assignment of assignments) {
+      if (assignment.assignedBy) userIds.add(String(assignment.assignedBy));
+      if (assignment.assignedOperator) userIds.add(String(assignment.assignedOperator));
+    }
+    for (const transfer of outgoingTransfers) {
+      if (transfer.transferredBy) userIds.add(String(transfer.transferredBy));
+      if (transfer.assignedOperator) userIds.add(String(transfer.assignedOperator));
+    }
+    for (const transfer of transfers) {
+      if (transfer.transferredBy) userIds.add(String(transfer.transferredBy));
+      if (transfer.assignedOperator) userIds.add(String(transfer.assignedOperator));
+    }
+    const users = await User.find({
+      _id: { $in: [...userIds].filter(mongoose.isValidObjectId).map(oid) },
+    })
+      .select('_id username')
+      .lean();
+    const userNames = new Map(users.map((user: AnyRecord) => [String(user._id), user.username]));
+    const incomingHistory = assignments.map((assignment) => {
+      const lotId = String(assignment.lotId);
+      const transfer = transferById.get(String(assignment.sourceTransfer ?? '')) ?? transferByLot.get(lotId);
+      const senderId = String(transfer?.transferredBy ?? assignment.assignedBy ?? '');
+      const recipientId = String(transfer?.assignedOperator ?? assignment.assignedOperator ?? '');
+      const currentOperatorId = String(step.ownerOperator ?? recipientId);
+      const quantity = Number(assignment.quantity ?? transfer?.quantity ?? lotById.get(lotId)?.quantity ?? 0);
+      const senderName = userNames.get(senderId) ?? 'Pengirim';
+      return {
+        id: String(transfer?._id ?? assignment._id ?? lotId),
+        direction: 'incoming',
+        lotName: `${senderName}-${quantity}pcs`,
+        quantity,
+        transferredAt: transfer?.transferredAt ?? transfer?.createdAt ?? assignment.assignedAt,
+        senderName: userNames.get(senderId) ?? 'Pengirim',
+        recipientName: userNames.get(recipientId) ?? 'Operator',
+        sourceProcess: steps.find((item) => String(item._id) === String(transfer?.sourceStepId))?.processName ?? 'Proses sebelumnya',
+        targetProcess: step.processName ?? `Proses ${step.sequence ?? ''}`,
+        currentOperatorName: userNames.get(currentOperatorId) ?? 'Operator',
+        lastStatus: step.status,
+      };
+    });
+    const outgoingHistory = outgoingTransfers.map((transfer) => {
+      const targetStep = steps.find(
+        (item) => String(item._id) === String(transfer.targetStepId) ||
+          (item.assignments ?? []).some(
+            (assignment: AnyRecord) => String(assignment.sourceTransfer ?? '') === String(transfer._id),
+          ),
+      );
+      const lotId = String(transfer.targetLot);
+      const recipientId = String(transfer.assignedOperator ?? '');
+      const currentOperatorId = String(targetStep?.ownerOperator ?? recipientId);
+      const quantity = Number(transfer.quantity ?? lotById.get(lotId)?.quantity ?? 0);
+      const senderName = userNames.get(String(transfer.transferredBy ?? '')) ?? 'Pengirim';
+      return {
+        id: String(transfer._id),
+        direction: 'outgoing',
+        lotName: `${senderName}-${quantity}pcs`,
+        quantity,
+        transferredAt: transfer.transferredAt ?? transfer.createdAt,
+        senderName: userNames.get(String(transfer.transferredBy ?? '')) ?? 'Pengirim',
+        recipientName: userNames.get(recipientId) ?? 'Operator',
+        sourceProcess: step.processName ?? `Proses ${step.sequence ?? ''}`,
+        targetProcess: targetStep?.processName ?? (transfer.targetStepId ? 'Proses tujuan' : null),
+        currentOperatorName: userNames.get(currentOperatorId) ?? 'Operator',
+        lastStatus: targetStep?.status ?? 'waiting_process_selection',
+      };
+    });
+    const history = [...incomingHistory, ...outgoingHistory].sort(
+      (a, b) => new Date(a.transferredAt ?? 0).getTime() - new Date(b.transferredAt ?? 0).getTime(),
+    );
+
+    return res.json({ success: true, data: { orderNumber: order.orderNumber, stepName: step.processName, history } });
+  } catch (error) {
+    console.error('GET operator-work/transfer-history:', error);
+    return res.status(500).json({ success: false, message: 'Gagal mengambil riwayat transfer.' });
+  }
+});
 
 // GET /operators
 router.get('/operators', async (_req: AuthRequest, res) => {

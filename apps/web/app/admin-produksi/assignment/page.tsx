@@ -187,21 +187,31 @@ export default function ProductionAssignmentPage() {
       return;
     }
 
-    const teamQuantity = Number(order.remainingQuantity ?? 0);
-    if (!Number.isSafeInteger(teamQuantity) || teamQuantity < 1) {
+    const remainingQuantity = Number(order.remainingQuantity ?? 0);
+    if (!Number.isSafeInteger(remainingQuantity) || remainingQuantity < 1) {
       setErrorMessage(
         `Tidak ada kuantitas PO yang tersisa untuk ${order.orderNumber}.`,
       );
       return;
     }
+    if (selectedIds.length > remainingQuantity) {
+      setErrorMessage(
+        `Jumlah operator tidak boleh melebihi ${formatNumber(remainingQuantity)} unit tersisa, agar setiap operator mendapat lot minimal 1 unit.`,
+      );
+      return;
+    }
 
-    // Setiap operator adalah anggota tim yang sama; jangan menjumlahkan
-    // kuantitas per anggota sebagai kuantitas PO yang berbeda.
-    const requestedAssignments = selectedIds.map((operatorId) => ({
+    // Bagi sisa kuantitas menjadi lot terpisah untuk setiap operator.
+    const baseQuantity = Math.floor(remainingQuantity / selectedIds.length);
+    const extraQuantity = remainingQuantity % selectedIds.length;
+    const requestedAssignments = selectedIds.map((operatorId, index) => ({
       operatorId,
-      quantity: teamQuantity,
+      quantity: baseQuantity + (index < extraQuantity ? 1 : 0),
     }));
-    const totalRequested = teamQuantity;
+    const totalRequested = requestedAssignments.reduce(
+      (total, assignment) => total + assignment.quantity,
+      0,
+    );
 
     setAssigningOrderId(order._id);
 
@@ -227,11 +237,11 @@ export default function ProductionAssignmentPage() {
           const assignment = requestedAssignments.find(
             (item) => item.operatorId === operator._id,
           );
-          return operator.username;
+          return `${operator.username} (${formatNumber(assignment?.quantity ?? 0)} unit)`;
         });
 
       setNotice(
-        `${order.orderNumber} berhasil ditugaskan kepada tim ${selectedNames.join(', ')} untuk seluruh ${formatNumber(totalRequested)} unit PO.`,
+        `${order.orderNumber}: ${formatNumber(totalRequested)} unit dibagi ke lot operator ${selectedNames.join(', ')}.`,
       );
 
       setSelectedOperatorsByOrder((current) => {
@@ -277,8 +287,8 @@ export default function ProductionAssignmentPage() {
                 Production Assignment
               </h1>
               <p className="mt-2 max-w-xl text-sm text-red-50">
-                Tugaskan jumlah unit ke satu atau beberapa Operator. Assignment
-                menggunakan kuantitas, bukan rentang nomor unit.
+              Bagikan sisa unit ke operator. Setiap operator mendapat lot
+              terpisah dan dapat mengerjakan proses yang sama secara bersamaan.
               </p>
             </div>
             <div className="flex flex-wrap gap-2">
@@ -340,7 +350,7 @@ export default function ProductionAssignmentPage() {
               {formatNumber(totalAssignedQuantity)}
             </p>
             <p className="mt-1 text-xs text-slate-500">
-              Kuantitas tim dihitung satu kali
+              Unit dibagi ke lot operator
             </p>
           </div>
           <div className={panelClass}>
@@ -384,7 +394,7 @@ export default function ProductionAssignmentPage() {
               {(
                 [
                   ['all', 'Semua PO'],
-                  ['unassigned', 'Belum ada tim'],
+                  ['unassigned', 'Belum ditugaskan'],
                   ['assigned', 'Sudah ada assignment'],
                 ] as const
               ).map(([value, label]) => (
@@ -476,8 +486,8 @@ export default function ProductionAssignmentPage() {
                     </div>
                     <span className="w-fit rounded-full border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-800">
                       {assignedQuantity > 0
-                        ? 'Tim sudah ditugaskan'
-                        : 'Belum ada tim'}
+                        ? 'Lot sudah ditugaskan'
+                        : 'Belum ditugaskan'}
                     </span>
                   </div>
 
@@ -538,7 +548,7 @@ export default function ProductionAssignmentPage() {
                   {order.assignments?.length > 0 && (
                     <div>
                       <h4 className="mb-2 text-sm font-semibold text-slate-700">
-                        Anggota tim yang sudah ditugaskan
+                        Operator dan lot yang sudah ditugaskan
                       </h4>
                       <div className="space-y-2">
                         {order.assignments.map((assignment, index) => {
@@ -565,7 +575,7 @@ export default function ProductionAssignmentPage() {
                   )}
 
                   <div>
-                    <p className={labelClass}>Pilih anggota tim Operator</p>
+                    <p className={labelClass}>Pilih Operator penerima lot</p>
                     {operators.length > 0 ? (
                       <div className="grid gap-3 sm:grid-cols-2">
                         {operators.map((operator) => {
@@ -616,11 +626,18 @@ export default function ProductionAssignmentPage() {
                               </label>
                               {checked && (
                                 <p className="ml-7 mt-2 text-xs font-medium text-blue-700">
-                                  Anggota tim — menangani seluruh{' '}
-                                  {formatNumber(
-                                    Number(order.remainingQuantity ?? 0),
+                                  Lot kerja: {formatNumber(
+                                    Math.floor(
+                                      Number(order.remainingQuantity ?? 0) /
+                                        Math.max(selectedIds.length, 1),
+                                    ) +
+                                      (selectedIds.indexOf(operator._id) <
+                                      Number(order.remainingQuantity ?? 0) %
+                                        Math.max(selectedIds.length, 1)
+                                        ? 1
+                                        : 0),
                                   )}{' '}
-                                  unit PO ini
+                                  unit
                                 </p>
                               )}
                             </div>
@@ -633,9 +650,9 @@ export default function ProductionAssignmentPage() {
                       </p>
                     )}
                     <p className="mt-2 text-xs leading-5 text-slate-500">
-                      Operator yang dipilih dianggap satu tim. Semua anggota
-                      bertanggung jawab atas seluruh kuantitas PO, dan kuantitas
-                      PO dihitung satu kali.
+                      Sisa kuantitas dibagi rata ke operator yang dipilih.
+                      Setiap operator mendapat lot sendiri dan dapat
+                      mengerjakan proses secara paralel.
                     </p>
                   </div>
 

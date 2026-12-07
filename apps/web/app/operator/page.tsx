@@ -21,10 +21,12 @@ import {
   completeProductionStep,
   completeProductionOrder,
   startOperatorWork,
+  getOperatorTransferHistory,
   type OperatorUser,
   type OperatorWorkItem,
   type IncomingTransfer,
   type ProductionLot,
+  type OperatorTransferHistory,
 } from '@/lib/api/operatorWork';
 
 type ResultForm = {
@@ -43,6 +45,36 @@ type TransferForm = {
 type DisplayWorkItem = OperatorWorkItem & {
   incomingTransfer?: IncomingTransfer;
 };
+
+function isOwnedWorkByUser(work: OperatorWorkItem, operatorId?: string) {
+  if (!operatorId) return false;
+  return (
+    String(work.step.ownerOperator ?? '') === operatorId ||
+    (work.step.ownerOperator != null &&
+      (work.step.assignments ?? []).some(
+        (assignment) =>
+          String(assignment.assignedOperator ?? '') === operatorId &&
+          Boolean(assignment.lotId),
+      ))
+  );
+}
+
+function isCompletedWorkForUser(work: OperatorWorkItem, operatorId?: string) {
+  if (!operatorId) return false;
+  const lotAssignments = (work.step.assignments ?? []).filter(
+    (assignment) =>
+      String(assignment.assignedOperator ?? '') === operatorId &&
+      Boolean(assignment.lotId),
+  );
+  if (lotAssignments.length > 0) {
+    return lotAssignments.every((assignment) => Boolean(assignment.completedAt));
+  }
+  return (
+    String(work.step.ownerOperator ?? '') === operatorId &&
+    work.step.status === 'completed' &&
+    !(work.inputLots ?? []).some((lot) => lot.availableQuantity > 0)
+  );
+}
 
 const emptyResult: ResultForm = {
   inputLotId: '',
@@ -80,11 +112,45 @@ function processName(step: OperatorWorkItem['step']) {
     `Proses ${step.sequence ?? ''}`
   );
 }
-function canFinalizeAfterCompletingStep(work: OperatorWorkItem) {
-  return (work.order.steps ?? []).every(
+function canFinalizeAfterCompletingStep(
+  work: OperatorWorkItem,
+  additionalGoodQuantity = 0,
+) {
+  const steps = work.order.steps ?? [];
+  const allStepsDoneAfterThisStep = steps.every(
     (step) =>
       step._id === work.step._id ||
       ['completed', 'cancelled'].includes(step.status),
+  );
+  const terminalSteps = steps.filter(
+    (step) =>
+      !steps.some((candidate) =>
+        (candidate.dependsOn ?? []).includes(step._id),
+      ),
+  );
+  const projectedGoodQuantity = terminalSteps.reduce(
+    (total, step) =>
+      total +
+      Number(step.quantityGood ?? 0) +
+      (step._id === work.step._id ? additionalGoodQuantity : 0),
+    0,
+  );
+  return (
+    allStepsDoneAfterThisStep &&
+    projectedGoodQuantity >= Number(work.order.quantity ?? 0)
+  );
+}
+function productionTargetIsShortAfterCompletingStep(
+  work: OperatorWorkItem,
+  additionalGoodQuantity = 0,
+) {
+  return (
+    (work.order.steps ?? []).every(
+      (step) =>
+        step._id === work.step._id ||
+        ['completed', 'cancelled'].includes(step.status),
+    ) &&
+    !canFinalizeAfterCompletingStep(work, additionalGoodQuantity)
   );
 }
 function productName(work: OperatorWorkItem) {
@@ -241,6 +307,23 @@ export default function OperatorPage() {
   const [resultForm, setResultForm] = useState<ResultForm>(emptyResult);
   const [transferForm, setTransferForm] = useState<TransferForm>(emptyTransfer);
   const [formMode, setFormMode] = useState<'result' | 'transfer' | null>(null);
+  const [transferHistory, setTransferHistory] =
+    useState<OperatorTransferHistory | null>(null);
+  const [transferHistoryLoading, setTransferHistoryLoading] = useState(false);
+  const [transferHistoryError, setTransferHistoryError] = useState('');
+
+  async function openTransferHistory(orderId: string, stepId: string) {
+    setTransferHistory({ orderNumber: '', stepName: '', history: [] });
+    setTransferHistoryLoading(true);
+    setTransferHistoryError('');
+    try {
+      setTransferHistory(await getOperatorTransferHistory(orderId, stepId));
+    } catch (err) {
+      setTransferHistoryError(getErrorMessage(err));
+    } finally {
+      setTransferHistoryLoading(false);
+    }
+  }
 
   const loadWork = useCallback(async (silent = false) => {
     if (silent) setRefreshing(true);
@@ -329,6 +412,15 @@ export default function OperatorPage() {
   const currentList = useMemo<DisplayWorkItem[]>(() => {
     const byStep = new Map<string, DisplayWorkItem>();
     for (const work of available) {
+      // Jika ada transfer lot yang menunggu proses dipilih, tampilkan kartu
+      // transfernya. Kartu available biasa akan memakai startOperatorWork dan
+      // dapat mengambil proses tanpa mengikat lot transfer ke proses tujuan.
+      const hasPendingTransfer = incomingTransfers.some(
+        (transfer) =>
+          transfer.order._id === work.order._id &&
+          transfer.eligibleSteps.some((step) => step._id === work.step._id),
+      );
+      if (hasPendingTransfer && !isOwnedWorkByUser(work, user?.id)) continue;
       byStep.set(`${work.order._id}:${work.step._id}`, work);
     }
     for (const work of mine) {
@@ -360,6 +452,7 @@ export default function OperatorPage() {
             status: 'active',
           },
         ],
+        assignedQuantity: transfer.transfer.quantity,
         availableQuantity: transfer.transfer.quantity,
         canStart: true,
         incomingTransfer: transfer,
@@ -376,31 +469,26 @@ export default function OperatorPage() {
         Number(a.step.sequence ?? 0) - Number(b.step.sequence ?? 0)
       );
     });
-  }, [available, mine, incomingTransfers]);
+  }, [available, mine, incomingTransfers, user?.id]);
   const workCounts = useMemo(() => {
     const completed = currentList.filter(
       (work) =>
-        String(work.step.ownerOperator ?? '') === user?.id &&
-        work.step.status === 'completed' &&
-        !(work.inputLots ?? []).some((lot) => lot.availableQuantity > 0),
+        isCompletedWorkForUser(work, user?.id),
     ).length;
     const newlyAvailable = new Set(
       currentList
         .filter(
           (work) =>
-            work.step.ownerOperator == null &&
-            work.showInNew !== false &&
+            ((work.step.ownerOperator == null && work.showInNew !== false) ||
+              Boolean(work.incomingTransfer)) &&
             !['completed', 'cancelled'].includes(work.step.status),
         )
         .map((work) => work.order._id),
     ).size;
     const working = currentList.filter(
       (work) =>
-        String(work.step.ownerOperator ?? '') === user?.id &&
-        !(
-          work.step.status === 'completed' &&
-          !(work.inputLots ?? []).some((lot) => lot.availableQuantity > 0)
-        ) &&
+        isOwnedWorkByUser(work, user?.id) &&
+        !isCompletedWorkForUser(work, user?.id) &&
         work.step.status !== 'cancelled',
     ).length;
     return {
@@ -415,13 +503,11 @@ export default function OperatorPage() {
       const hasRemainingInput = (work.inputLots ?? []).some(
         (lot) => lot.availableQuantity > 0,
       );
-      const isCompleted =
-        work.step.status === 'completed' && !hasRemainingInput;
-      const ownedByCurrentOperator =
-        String(work.step.ownerOperator ?? '') === user?.id;
+      const isCompleted = isCompletedWorkForUser(work, user?.id);
+      const ownedByCurrentOperator = isOwnedWorkByUser(work, user?.id);
       const isNew =
-        work.step.ownerOperator == null &&
-        work.showInNew !== false &&
+        ((work.step.ownerOperator == null && work.showInNew !== false) ||
+          Boolean(work.incomingTransfer)) &&
         !['completed', 'cancelled'].includes(work.step.status);
       if (workFilter === 'new') return isNew;
       if (workFilter === 'working')
@@ -435,17 +521,21 @@ export default function OperatorPage() {
       return (
         work.step.status !== 'cancelled' &&
         ((work.step.ownerOperator == null && work.showInNew !== false) ||
+          Boolean(work.incomingTransfer) ||
           ownedByCurrentOperator)
       );
     };
 
-    const matching = currentList.filter(matchesFilter);
+    const matching = currentList.filter(matchesFilter).sort(
+      (a, b) => Number(Boolean(b.incomingTransfer)) - Number(Boolean(a.incomingTransfer)),
+    );
     // Ringkas semua proses yang belum diklaim menjadi satu kartu per PO
     // dan produk. Proses yang sudah diklaim tetap tampil satu kartu per step.
     const seenUnclaimedOrders = new Set<string>();
     const deduplicated = matching.filter((work) => {
       const isUnclaimed =
-        work.step.ownerOperator == null &&
+        !isOwnedWorkByUser(work, user?.id) &&
+        (work.step.ownerOperator == null || Boolean(work.incomingTransfer)) &&
         !['completed', 'cancelled'].includes(work.step.status);
       if (!isUnclaimed) return true;
 
@@ -462,12 +552,12 @@ export default function OperatorPage() {
 
     return deduplicated.sort((a, b) => {
       const aIsNew =
-        a.step.ownerOperator == null &&
-        a.showInNew !== false &&
+        ((a.step.ownerOperator == null && a.showInNew !== false) ||
+          Boolean(a.incomingTransfer)) &&
         !['completed', 'cancelled'].includes(a.step.status);
       const bIsNew =
-        b.step.ownerOperator == null &&
-        b.showInNew !== false &&
+        ((b.step.ownerOperator == null && b.showInNew !== false) ||
+          Boolean(b.incomingTransfer)) &&
         !['completed', 'cancelled'].includes(b.step.status);
       return Number(bIsNew) - Number(aIsNew);
     });
@@ -475,11 +565,22 @@ export default function OperatorPage() {
   const selectedAvailableWorks = available.filter(
     (work) =>
       work.order._id === claimModalOrderId &&
-      work.step.ownerOperator == null &&
-      !['completed', 'cancelled'].includes(work.step.status) &&
       work.canClaim !== false &&
       selectedAvailableKeys.includes(`${work.order._id}:${work.step._id}`),
   );
+  const selectedClaimTransfer = incomingTransfers.find(
+    (item) => item.transfer._id === claimModalTransferId,
+  );
+  const transferEligibleStepIds = new Set(
+    selectedClaimTransfer?.eligibleSteps.map((step) => step._id) ?? [],
+  );
+  const otherAvailableClaimWorks = available
+    .filter(
+      (work) =>
+        work.order._id === claimModalOrderId &&
+        !transferEligibleStepIds.has(work.step._id),
+    )
+    .sort((a, b) => Number(a.step.sequence ?? 0) - Number(b.step.sequence ?? 0));
   const selectedInputLots = (selectedWork?.inputLots ?? []).filter(
     (lot) => lot.availableQuantity > 0,
   );
@@ -512,7 +613,10 @@ export default function OperatorPage() {
 
   async function handleStartSelected() {
     const selectedWorks = selectedAvailableWorks;
-    if (selectedWorks.length === 0) {
+    if (
+      selectedWorks.length === 0 &&
+      selectedTransferProcessIds.length === 0
+    ) {
       setError('Centang minimal satu proses yang ingin kamu ambil.');
       return;
     }
@@ -523,26 +627,41 @@ export default function OperatorPage() {
     const started: string[] = [];
     try {
       const linkedStepIds = new Set<string>();
-      const orderTransfers = incomingTransfers.filter(
-        (item) => item.order._id === claimModalOrderId,
-      );
+      const orderTransfers = claimModalTransferId
+        ? incomingTransfers.filter(
+            (item) => item.transfer._id === claimModalTransferId,
+          )
+        : incomingTransfers.filter(
+            (item) => item.order._id === claimModalOrderId,
+          );
 
       // Kaitkan transfer yang cocok dengan proses terpilih, lalu proses lain
       // tetap diklaim dari checklist yang sama.
       for (const transfer of orderTransfers) {
-        const matchingWorks = selectedWorks.filter((work) =>
-          transfer.eligibleSteps.some((step) => step._id === work.step._id),
-        );
-        if (matchingWorks.length === 0) continue;
+        const matchingStepIds = claimModalTransferId
+          ? selectedTransferProcessIds.filter((stepId) =>
+              transfer.eligibleSteps.some((step) => step._id === stepId),
+            )
+          : selectedWorks
+              .filter((work) =>
+                transfer.eligibleSteps.some(
+                  (step) => step._id === work.step._id,
+                ),
+              )
+              .map((work) => work.step._id);
+        if (matchingStepIds.length === 0) continue;
         await selectTransferProcesses(
           transfer.transfer._id,
-          matchingWorks.map((work) => work.step._id),
+          matchingStepIds,
         );
-        matchingWorks.forEach((work) => linkedStepIds.add(work.step._id));
+        matchingStepIds.forEach((stepId) => linkedStepIds.add(stepId));
         started.push(
-          ...matchingWorks.map(
-            (work) => `${work.order.orderNumber} · ${processName(work.step)}`,
-          ),
+          ...matchingStepIds.map((stepId) => {
+            const step = transfer.eligibleSteps.find(
+              (item) => item._id === stepId,
+            );
+            return `${transfer.order.orderNumber} · ${step ? processName(step) : 'Proses'}`;
+          }),
         );
       }
 
@@ -559,7 +678,7 @@ export default function OperatorPage() {
       setClaimModalOrderId(null);
       setClaimModalTransferId(null);
       setNotice(
-        `Berhasil mengambil ${started.length} proses: ${started.join('; ')}.`,
+        `Berhasil mengambil ${started.length} proses: ${started.join('; ')}.${claimModalTransferId && linkedStepIds.size > 0 ? ' Lot transfer sudah ditautkan ke proses yang dipilih.' : ''}`,
       );
       await loadWork(true);
     } catch (err) {
@@ -675,15 +794,24 @@ export default function OperatorPage() {
         },
       );
       let productionCompleted = false;
-      if (completeStep && canFinalizeAfterCompletingStep(selectedWork)) {
+      if (
+        completeStep &&
+        canFinalizeAfterCompletingStep(selectedWork, goodQuantity)
+      ) {
         await completeProductionOrder(
           selectedWork.order._id,
           selectedWork.step._id,
         );
         productionCompleted = true;
       }
+      const targetStillShort =
+        completeStep &&
+        productionTargetIsShortAfterCompletingStep(
+          selectedWork,
+          goodQuantity,
+        );
       setNotice(
-        `Hasil tersimpan: ${formatNumber(processedQuantity)} diproses, ${formatNumber(goodQuantity)} baik, ${formatNumber(scrapQuantity)} rusak${productionCompleted ? '. Proses terakhir dan produksi selesai; jumlah barang jadi aktual sudah dimasukkan ke inventori.' : completeStep ? '. Proses ditandai selesai.' : '. Proses masih dapat menerima pencatatan hasil berikutnya.'}`,
+        `Hasil tersimpan: ${formatNumber(processedQuantity)} diproses, ${formatNumber(goodQuantity)} baik, ${formatNumber(scrapQuantity)} rusak${productionCompleted ? '. Proses terakhir dan produksi selesai; jumlah barang jadi aktual sudah dimasukkan ke inventori.' : targetStillShort ? `. Proses selesai, tetapi produksi tetap berjalan karena barang baik belum mencapai target ${formatNumber(selectedWork.order.quantity)} unit.` : completeStep ? '. Proses ditandai selesai.' : '. Proses masih dapat menerima pencatatan hasil berikutnya.'}`,
       );
       setSelectedWork(null);
       setFormMode(null);
@@ -728,8 +856,9 @@ export default function OperatorPage() {
         await completeProductionOrder(work.order._id, work.step._id);
         productionCompleted = true;
       }
+      const targetStillShort = productionTargetIsShortAfterCompletingStep(work);
       setNotice(
-        `Proses ${processName(work.step)} selesai. Tidak ada hasil atau lot baru yang dibuat.${productionCompleted ? ' Produksi juga selesai dan jumlah barang jadi aktual sudah dimasukkan ke inventori.' : ''}`,
+        `Proses ${processName(work.step)} selesai. Tidak ada hasil atau lot baru yang dibuat.${productionCompleted ? ' Produksi juga selesai dan jumlah barang jadi aktual sudah dimasukkan ke inventori.' : targetStillShort ? ` Produksi tetap berjalan karena barang baik belum mencapai target ${formatNumber(work.order.quantity)} unit.` : ''}`,
       );
       setSelectedWork(null);
       setFormMode(null);
@@ -950,10 +1079,17 @@ export default function OperatorPage() {
                 const hasRemainingInput = (work.inputLots ?? []).some(
                   (lot) => lot.availableQuantity > 0,
                 );
+                const ownedByCurrentOperator = isOwnedWorkByUser(
+                  work,
+                  user?.id,
+                );
+                const workCompletedForCurrentOperator =
+                  isCompletedWorkForUser(work, user?.id);
                 // Koreksi tampilan data lama: completed + stok input tersisa
                 // berarti proses masih perlu dilanjutkan, bukan benar-benar selesai.
-                const displayStatus =
-                  work.step.status === 'completed' && hasRemainingInput
+                const displayStatus = workCompletedForCurrentOperator
+                  ? 'completed'
+                  : work.step.status === 'completed' && hasRemainingInput
                     ? 'partially_completed'
                     : work.step.status;
                 const canRecordResult =
@@ -974,7 +1110,7 @@ export default function OperatorPage() {
                     (!hasRemainingInput &&
                       Number(work.step.quantityProcessed ?? 0) > 0));
                 const finalStepOwned =
-                  isLastWorkflowStep && work.step.ownerOperator != null;
+                  isLastWorkflowStep && ownedByCurrentOperator;
                 const allOutputLotsSent = work.outputLotsTransferred === true;
                 const hasTransferableOutput = (work.outputLots ?? []).some(
                   (lot) => lot.availableQuantity > 0,
@@ -982,7 +1118,31 @@ export default function OperatorPage() {
                 return (
                   <article
                     key={key}
-                    className={`min-w-0 rounded-2xl border border-slate-200 border-l-4 ${displayStatus === 'completed' ? 'border-l-green-600' : displayStatus === 'in_progress' || displayStatus === 'partially_completed' ? 'border-l-blue-600' : 'border-l-red-600'} bg-white p-2 shadow-sm transition`}
+                    role={workCompletedForCurrentOperator ? 'button' : undefined}
+                    tabIndex={workCompletedForCurrentOperator ? 0 : undefined}
+                    onClick={(event) => {
+                      if (
+                        !workCompletedForCurrentOperator ||
+                        (event.target as HTMLElement).closest('button')
+                      )
+                        return;
+                      void openTransferHistory(work.order._id, work.step._id);
+                    }}
+                    onKeyDown={(event) => {
+                      if (
+                        workCompletedForCurrentOperator &&
+                        (event.key === 'Enter' || event.key === ' ')
+                      ) {
+                        event.preventDefault();
+                        void openTransferHistory(work.order._id, work.step._id);
+                      }
+                    }}
+                    aria-label={
+                      workCompletedForCurrentOperator
+                        ? `Lihat riwayat transfer ${work.order.orderNumber}`
+                        : undefined
+                    }
+                    className={`min-w-0 rounded-2xl border border-slate-200 border-l-4 ${displayStatus === 'completed' ? 'border-l-green-600' : displayStatus === 'in_progress' || displayStatus === 'partially_completed' ? 'border-l-blue-600' : 'border-l-red-600'} bg-white p-2 shadow-sm transition ${workCompletedForCurrentOperator ? 'cursor-pointer hover:shadow-md focus:outline-none focus:ring-2 focus:ring-blue-500' : ''}`}
                   >
                     <div className="flex min-w-0 items-start justify-between gap-3">
                       <div className="min-w-0">
@@ -1001,7 +1161,7 @@ export default function OperatorPage() {
                       <span
                         className={`shrink-0 rounded-lg border-0 px-3 py-1.5 text-xs font-bold ${work.step.ownerOperator == null ? 'bg-yellow-400 text-slate-900' : displayStatus === 'completed' ? 'bg-green-500 text-white' : displayStatus === 'in_progress' || displayStatus === 'partially_completed' ? 'bg-blue-600 text-white' : 'bg-yellow-400 text-slate-900'}`}
                       >
-                        {work.step.ownerOperator == null
+                        {work.step.ownerOperator == null || work.incomingTransfer
                           ? 'Tugas'
                           : statusLabel(displayStatus)}
                       </span>
@@ -1020,7 +1180,7 @@ export default function OperatorPage() {
                         <div>
                           <p className="text-slate-500">Jumlah Dikirim</p>
                           <p className="mt-1 font-bold text-slate-900">
-                            {formatNumber(work.availableQuantity)} unit
+                            {formatNumber(work.assignedQuantity ?? work.availableQuantity)} unit
                           </p>
                         </div>
                         <div>
@@ -1033,7 +1193,8 @@ export default function OperatorPage() {
                     </div>
                     {work.incomingTransfer && (
                       <p className="mt-2 rounded-lg bg-blue-50 px-3 py-2 text-xs text-blue-800">
-                        Transfer masuk dari{' '}
+                        Lot {work.incomingTransfer.transfer.lotName || `${work.incomingTransfer.transfer.senderName || 'Operator'}-${formatNumber(work.incomingTransfer.transfer.quantity)}pcs`}
+                        {' · '}dikirim oleh {work.incomingTransfer.transfer.senderName || 'Operator'} dari{' '}
                         {work.incomingTransfer.sourceStep?.processName ||
                           work.incomingTransfer.sourceStep?.processCode ||
                           work.incomingTransfer.sourceStep?.process ||
@@ -1077,16 +1238,17 @@ export default function OperatorPage() {
                       </p>
                     )} */}
                     <div className="mt-3 flex flex-wrap gap-2">
-                      {work.step.ownerOperator == null &&
-                        !['completed', 'cancelled'].includes(
-                          work.step.status,
-                        ) && (
+                      {((work.step.ownerOperator == null &&
+                        !['completed', 'cancelled'].includes(work.step.status)) ||
+                        Boolean(work.incomingTransfer)) && (
                           <button
                             type="button"
                             disabled={Boolean(busyKey)}
                             onClick={() => {
                               setClaimModalOrderId(work.order._id);
-                              setClaimModalTransferId(null);
+                              setClaimModalTransferId(
+                                work.incomingTransfer?.transfer._id ?? null,
+                              );
                               setSelectedAvailableKeys([]);
                               setSelectedTransferProcessIds([]);
                               setError('');
@@ -1097,7 +1259,7 @@ export default function OperatorPage() {
                             Kerjakan
                           </button>
                         )}
-                      {work.step.ownerOperator != null &&
+                      {ownedByCurrentOperator &&
                         (canRecordResult || allInputLotsRecorded) && (
                           <button
                             type="button"
@@ -1110,7 +1272,7 @@ export default function OperatorPage() {
                               : 'Catat hasil'}
                           </button>
                         )}
-                      {work.step.ownerOperator != null &&
+                      {ownedByCurrentOperator &&
                         work.step.status !== 'cancelled' &&
                         (hasTransferableOutput ||
                           allOutputLotsSent ||
@@ -1151,7 +1313,7 @@ export default function OperatorPage() {
                                     : 'Kirim Ke'}
                           </button>
                         )}
-                      {work.step.ownerOperator != null &&
+                      {ownedByCurrentOperator &&
                         ['in_progress', 'partially_completed'].includes(
                           work.step.status,
                         ) &&
@@ -1172,8 +1334,8 @@ export default function OperatorPage() {
                               : 'Selesaikan proses'}
                           </button>
                         )}
-                      {work.step.ownerOperator != null &&
-                        work.step.status === 'completed' &&
+                      {ownedByCurrentOperator &&
+                        workCompletedForCurrentOperator &&
                         !hasRemainingInput && (
                           <span className="inline-flex min-h-11 items-center rounded-xl bg-emerald-50 px-4 text-sm font-semibold text-emerald-700">
                             Proses selesai
@@ -1186,6 +1348,125 @@ export default function OperatorPage() {
             </div>
           )}
         </section>
+
+        {transferHistory && (
+          <div
+            className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/60 p-4"
+            onClick={(event) => {
+              if (event.target === event.currentTarget) setTransferHistory(null);
+            }}
+          >
+            <section
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="transfer-history-title"
+              className="max-h-[85dvh] w-full max-w-lg overflow-y-auto rounded-2xl bg-white p-4 shadow-2xl"
+            >
+              <div className="mb-4 flex items-start justify-between gap-3">
+                <div>
+                  <h2
+                    id="transfer-history-title"
+                    className="text-lg font-extrabold text-slate-900"
+                  >
+                    Riwayat pengiriman
+                  </h2>
+                  <p className="mt-1 text-sm text-slate-500">
+                    {transferHistory.orderNumber
+                      ? `${transferHistory.orderNumber} · ${transferHistory.stepName || 'Proses'}`
+                      : 'Memuat riwayat...'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTransferHistory(null)}
+                  className="rounded-lg px-3 py-1 text-xl text-slate-500 hover:bg-slate-100"
+                  aria-label="Tutup riwayat"
+                >
+                  ×
+                </button>
+              </div>
+
+              {transferHistoryLoading ? (
+                <p className="py-8 text-center text-sm text-slate-500">
+                  Memuat riwayat transfer...
+                </p>
+              ) : transferHistoryError ? (
+                <p className="rounded-xl bg-red-50 p-3 text-sm text-red-700">
+                  {transferHistoryError}
+                </p>
+              ) : transferHistory.history.length === 0 ? (
+                <p className="rounded-xl bg-slate-50 p-4 text-sm text-slate-600">
+                  Belum ada riwayat lot untuk proses ini.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  <p className="px-1 text-xs text-slate-500">
+                    Riwayat hanya menampilkan lot yang ditugaskan pada proses ini.
+                  </p>
+                  {transferHistory.history.map((item, index) => (
+                    <article
+                      key={item.id}
+                      className="rounded-xl border border-slate-200 bg-slate-50 p-3"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <p className="text-sm font-bold text-slate-900">
+                          {item.lotName}
+                        </p>
+                        <span className="shrink-0 rounded-full bg-blue-50 px-2.5 py-1 text-xs font-bold text-blue-700">
+                          #{index + 1}
+                        </span>
+                      </div>
+                      <dl className="mt-3 grid grid-cols-2 gap-x-3 gap-y-2 text-sm">
+                        <div>
+                          <dt className="text-slate-500">
+                            {item.direction === 'outgoing' ? 'Dikirim oleh' : 'Diterima dari'}
+                          </dt>
+                          <dd className="font-semibold text-slate-800">
+                            {item.senderName}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-slate-500">
+                            {item.direction === 'outgoing' ? 'Dikirim ke' : 'Penerima'}
+                          </dt>
+                          <dd className="font-semibold text-slate-800">
+                            {item.recipientName}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-slate-500">Jumlah</dt>
+                          <dd className="font-semibold text-slate-800">
+                            {formatNumber(item.quantity)} unit
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-slate-500">Operator terakhir</dt>
+                          <dd className="font-semibold text-slate-800">
+                            {item.currentOperatorName}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-slate-500">Status</dt>
+                          <dd className="font-semibold text-slate-800">
+                            {item.lastStatus === 'waiting_process_selection'
+                              ? 'Menunggu pilih proses'
+                              : statusLabel(item.lastStatus)}
+                          </dd>
+                        </div>
+                        <div className="col-span-2">
+                          <dt className="text-slate-500">Proses tujuan</dt>
+                          <dd className="font-semibold text-slate-800">
+                            {item.targetProcess}
+                          </dd>
+                        </div>
+                      </dl>
+                    </article>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
+        )}
 
         {claimModalOrderId && (
           <div
@@ -1232,11 +1513,11 @@ export default function OperatorPage() {
               </div>
               <div className="space-y-1">
                 {claimModalTransferId
-                  ? (
-                      incomingTransfers.find(
-                        (item) => item.transfer._id === claimModalTransferId,
-                      )?.eligibleSteps ?? []
-                    )
+                  ? <>
+                    <p className="px-2 pt-1 text-xs font-semibold text-blue-700">
+                      Proses yang bisa memakai lot transfer ({formatNumber(selectedClaimTransfer?.transfer.quantity ?? 0)} unit)
+                    </p>
+                    {(selectedClaimTransfer?.eligibleSteps ?? [])
                       .slice()
                       .sort(
                         (a, b) =>
@@ -1274,19 +1555,60 @@ export default function OperatorPage() {
                               </span>
                               <span className="block text-xs text-slate-500">
                                 Transfer tersedia:{' '}
-                                {formatNumber(
-                                  incomingTransfers.find(
-                                    (item) =>
-                                      item.transfer._id ===
-                                      claimModalTransferId,
-                                  )?.transfer.quantity ?? 0,
-                                )}{' '}
+                                {formatNumber(selectedClaimTransfer?.transfer.quantity ?? 0)}{' '}
                                 unit
                               </span>
                             </span>
                           </label>
                         );
-                      })
+                      })}
+                    <p className="px-2 pt-2 text-xs font-semibold text-slate-600">
+                      Proses lain dalam PO ini
+                    </p>
+                    {otherAvailableClaimWorks.map((work) => {
+                      const key = `${work.order._id}:${work.step._id}`;
+                      const selectable = work.canClaim !== false;
+                      const checked = selectedAvailableKeys.includes(key);
+                      return (
+                        <label
+                          key={key}
+                          className={`flex items-start gap-2 rounded-lg px-2 py-2 ${
+                            selectable
+                              ? 'cursor-pointer hover:bg-blue-50'
+                              : 'cursor-not-allowed bg-slate-50 opacity-60'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={!selectable || Boolean(busyKey)}
+                            onChange={(event) =>
+                              setSelectedAvailableKeys((current) =>
+                                event.target.checked
+                                  ? [...current, key]
+                                  : current.filter((item) => item !== key),
+                              )
+                            }
+                            className="mt-1 size-4 shrink-0 accent-blue-700"
+                          />
+                          <span className="min-w-0 flex-1">
+                            <span className="block text-sm font-semibold text-slate-900">
+                              #{work.step.sequence ?? '-'} · {processName(work.step)}
+                            </span>
+                            <span className="block text-xs text-slate-500">
+                              {selectable
+                                ? work.canStart === false
+                                  ? `Bisa diklaim · ${work.blockedReason || 'menunggu proses sebelumnya'}`
+                                  : work.availableQuantity > 0
+                                  ? `Input tersedia: ${formatNumber(work.availableQuantity)} unit`
+                                  : 'Menunggu lot input tersedia'
+                                : work.blockedReason || statusLabel(work.step.status)}
+                            </span>
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </>
                   : available
                       .filter((work) => work.order._id === claimModalOrderId)
                       .sort(
@@ -1296,12 +1618,7 @@ export default function OperatorPage() {
                       )
                       .map((work) => {
                         const key = `${work.order._id}:${work.step._id}`;
-                        const selectable =
-                          work.step.ownerOperator == null &&
-                          work.canClaim !== false &&
-                          !['completed', 'cancelled'].includes(
-                            work.step.status,
-                          );
+                        const selectable = work.canClaim !== false;
                         const checked = selectedAvailableKeys.includes(key);
                         return (
                           <label
@@ -1332,11 +1649,13 @@ export default function OperatorPage() {
                               </span>
                               <span className="block text-xs text-slate-500">
                                 {selectable
-                                  ? work.availableQuantity > 0
+                                  ? work.canStart === false
+                                    ? `Bisa diklaim · ${work.blockedReason || 'menunggu proses sebelumnya'}`
+                                    : work.availableQuantity > 0
                                     ? `Input tersedia: ${formatNumber(work.availableQuantity)} unit`
                                     : 'Menunggu lot input tersedia'
                                   : work.step.ownerOperator
-                                    ? 'Sudah diambil operator'
+                                    ? 'Proses sudah diambil; transfer lot tersedia untuk kamu.'
                                     : statusLabel(work.step.status)}
                               </span>
                             </span>
@@ -1363,7 +1682,7 @@ export default function OperatorPage() {
                   disabled={
                     Boolean(busyKey) ||
                     (claimModalTransferId
-                      ? selectedTransferProcessIds.length === 0
+                      ? selectedTransferProcessIds.length + selectedAvailableWorks.length === 0
                       : selectedAvailableWorks.length === 0)
                   }
                   onClick={() => void handleStartSelected()}
@@ -1371,7 +1690,7 @@ export default function OperatorPage() {
                 >
                   {busyKey === 'claim-selected-processes'
                     ? 'Memulai...'
-                    : `Kerjakan (${claimModalTransferId ? selectedTransferProcessIds.length : selectedAvailableWorks.length})`}
+                    : `Kerjakan (${claimModalTransferId ? selectedTransferProcessIds.length + selectedAvailableWorks.length : selectedAvailableWorks.length})`}
                 </button>
               </div>
             </div>

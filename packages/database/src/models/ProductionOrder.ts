@@ -12,6 +12,15 @@ const productionAssignmentSchema = new Schema(
       ref: 'User',
       required: true,
     },
+    lotId: {
+      type: Schema.Types.ObjectId,
+      ref: 'ProductionLot',
+      default: null,
+    },
+    completedAt: {
+      type: Date,
+      default: null,
+    },
     quantity: {
       type: Number,
       required: true,

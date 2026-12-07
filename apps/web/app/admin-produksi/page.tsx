@@ -81,6 +81,45 @@ type ProductionOrder = {
   inputLots?: { _id: string; lotCode?: string; availableQuantity: number }[];
 };
 
+type ProductionOrderHistory = {
+  orderNumber: string;
+  productName?: string;
+  orderQuantity: number;
+  orderStatus: string;
+  completedAt?: string | null;
+  resultHistory: Array<{
+    id: string;
+    processName: string;
+    sequence: number;
+    operatorName: string;
+    recordedAt?: string;
+    notes?: string;
+    inspectedQuantity: number;
+    goodQuantity: number;
+    scrapQuantity: number;
+    allocations: Array<{
+      inputLot: string;
+      quantityProcessed: number;
+      goodQuantity: number;
+      scrapQuantity: number;
+      goodLot?: string | null;
+      scrapLot?: string | null;
+    }>;
+  }>;
+  transferHistory: Array<{
+    id: string;
+    lotCode: string;
+    quantity: number;
+    fromProcess: string;
+    toProcess: string;
+    senderName: string;
+    recipientName: string;
+    transferredAt?: string;
+    notes?: string;
+    status: string;
+  }>;
+};
+
 type OrdersResponse =
   | ProductionOrder[]
   | {
@@ -159,12 +198,14 @@ function OperatorStyleOrderCard({
   workflowSteps: providedWorkflowSteps,
   onRefresh,
   isDikerjakanMenu = false,
+  showHistory = false,
 }: {
   order: ProductionOrder;
   productFallback?: ProductInfo;
   workflowSteps?: ProductionStep[];
   onRefresh: () => Promise<unknown>;
   isDikerjakanMenu?: boolean;
+  showHistory?: boolean;
 }) {
   const [activeStepId, setActiveStepId] = useState<string | null>(null);
   const [inputLotId, setInputLotId] = useState('');
@@ -183,6 +224,9 @@ function OperatorStyleOrderCard({
   const [selectedOperatorIds, setSelectedOperatorIds] = useState<string[]>([]);
   const [transferNotes, setTransferNotes] = useState('');
   const [operatorsLoading, setOperatorsLoading] = useState(false);
+  const [history, setHistory] = useState<ProductionOrderHistory | null>(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState('');
 
   const steps = order.steps?.length
     ? order.steps
@@ -221,6 +265,27 @@ function OperatorStyleOrderCard({
       all.findIndex((item) => item._id === lot._id) === index,
   );
   const selectedOutputLot = selectedOutputLots[0] ?? null;
+
+  const openProductionHistory = async () => {
+    setHistoryLoading(true);
+    setHistoryError('');
+    try {
+      const response = await apiFetch<{
+        success?: boolean;
+        data: ProductionOrderHistory;
+        message?: string;
+      }>(`/api/production-orders/${order._id}/history`);
+      setHistory(response.data);
+    } catch (loadError) {
+      setHistoryError(
+        loadError instanceof Error
+          ? loadError.message
+          : 'Riwayat produksi gagal dimuat.',
+      );
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
 
   useEffect(() => {
     if (!transferStepId) return;
@@ -683,6 +748,16 @@ function OperatorStyleOrderCard({
             )} */}
 
             <div className="mt-3 flex flex-wrap gap-2">
+              {showHistory && (
+                <button
+                  type="button"
+                  onClick={() => void openProductionHistory()}
+                  disabled={historyLoading}
+                  className={secondaryButtonClass}
+                >
+                  {historyLoading ? 'Memuat riwayat...' : 'Riwayat produksi'}
+                </button>
+              )}
               {(canRecord || allInputLotsRecorded) && (
                 <button
                   type="button"
@@ -791,6 +866,88 @@ function OperatorStyleOrderCard({
           </article>
         );
       })}
+
+      {(history || historyError) && (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/60 p-3"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) {
+              setHistory(null);
+              setHistoryError('');
+            }
+          }}
+        >
+          <section className="max-h-[88dvh] w-full max-w-3xl overflow-y-auto rounded-2xl bg-white p-4 shadow-2xl sm:p-6">
+            <div className="sticky top-0 z-10 flex items-start justify-between gap-3 bg-white pb-3">
+              <div>
+                <h2 className="text-xl font-extrabold text-slate-900">Riwayat produksi</h2>
+                <p className="mt-1 text-sm text-slate-500">
+                  {history?.orderNumber ?? order.orderNumber}
+                  {history?.productName ? ` · ${history.productName}` : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => { setHistory(null); setHistoryError(''); }}
+                className="rounded-lg px-3 py-1 text-2xl font-bold text-slate-500 hover:bg-slate-100"
+                aria-label="Tutup riwayat"
+              >×</button>
+            </div>
+            {historyError ? (
+              <p role="alert" className="rounded-xl bg-red-50 p-3 text-sm text-red-700">{historyError}</p>
+            ) : history && (
+              <div className="space-y-5">
+                <div className="grid grid-cols-2 gap-2 rounded-xl bg-slate-50 p-3 text-sm sm:grid-cols-4">
+                  <p><span className="block text-xs text-slate-500">Jumlah order</span><b>{formatNumber(history.orderQuantity)} unit</b></p>
+                  <p><span className="block text-xs text-slate-500">Status PO</span><b>{operatorStatus(history.orderStatus)}</b></p>
+                  <p><span className="block text-xs text-slate-500">Hasil tercatat</span><b>{history.resultHistory.length} kali</b></p>
+                  <p><span className="block text-xs text-slate-500">Waktu selesai</span><b>{history.completedAt ? new Date(history.completedAt).toLocaleString('id-ID') : '—'}</b></p>
+                </div>
+                <section>
+                  <h3 className="mb-2 font-bold text-slate-900">Pencatatan hasil per proses dan lot</h3>
+                  <div className="space-y-2">
+                    {history.resultHistory.map((result) => (
+                      <article key={result.id} className="rounded-xl border border-slate-200 p-3">
+                        <div className="flex flex-wrap justify-between gap-2 text-sm">
+                          <b>#{result.sequence} · {result.processName}</b>
+                          <span className="text-slate-500">{result.recordedAt ? new Date(result.recordedAt).toLocaleString('id-ID') : 'Waktu tidak tersedia'}</span>
+                        </div>
+                        <p className="mt-1 text-sm text-slate-600">Operator: <b>{result.operatorName}</b> · Diproses {formatNumber(result.inspectedQuantity)} · Baik {formatNumber(result.goodQuantity)} · Rusak {formatNumber(result.scrapQuantity)}</p>
+                        <div className="mt-2 space-y-1">
+                          {result.allocations.map((allocation, index) => (
+                            <p key={`${result.id}:${index}`} className="rounded-lg bg-slate-50 px-2.5 py-2 text-xs text-slate-700">
+                              {allocation.inputLot}: {formatNumber(allocation.quantityProcessed)} diproses, {formatNumber(allocation.goodQuantity)} baik{allocation.goodLot ? ` → ${allocation.goodLot}` : ''}, {formatNumber(allocation.scrapQuantity)} rusak{allocation.scrapLot ? ` → ${allocation.scrapLot}` : ''}
+                            </p>
+                          ))}
+                        </div>
+                        {result.notes && <p className="mt-2 text-xs text-slate-500">Catatan: {result.notes}</p>}
+                      </article>
+                    ))}
+                    {history.resultHistory.length === 0 && <p className="text-sm text-slate-500">Belum ada pencatatan hasil.</p>}
+                  </div>
+                </section>
+                <section>
+                  <h3 className="mb-2 font-bold text-slate-900">Riwayat serah terima lot</h3>
+                  <div className="space-y-2">
+                    {history.transferHistory.map((transfer) => (
+                      <article key={transfer.id} className="rounded-xl border border-blue-100 bg-blue-50/60 p-3 text-sm">
+                        <div className="flex flex-wrap justify-between gap-2">
+                          <b>{transfer.lotCode} · {formatNumber(transfer.quantity)} unit</b>
+                          <span className="text-slate-500">{transfer.transferredAt ? new Date(transfer.transferredAt).toLocaleString('id-ID') : 'Waktu tidak tersedia'}</span>
+                        </div>
+                        <p className="mt-1 text-slate-700">{transfer.fromProcess} → {transfer.toProcess}</p>
+                        <p className="text-slate-600">Dikirim oleh <b>{transfer.senderName}</b> kepada <b>{transfer.recipientName}</b> · Status proses: {operatorStatus(transfer.status)}</p>
+                        {transfer.notes && <p className="mt-1 text-xs text-slate-500">Catatan: {transfer.notes}</p>}
+                      </article>
+                    ))}
+                    {history.transferHistory.length === 0 && <p className="text-sm text-slate-500">Belum ada serah terima antar operator.</p>}
+                  </div>
+                </section>
+              </div>
+            )}
+          </section>
+        </div>
+      )}
 
       {transferStep && (
         <div
@@ -1675,6 +1832,7 @@ export default function AdminProduksiPlanningPage() {
                   return (
                     <OperatorStyleOrderCard
                       key={`${order._id}:${firstStep._id}`}
+                      showHistory
                       order={{ ...order, steps: [firstStep] }}
                       workflowSteps={
                         order.steps ?? (order.step ? [order.step] : [])

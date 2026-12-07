@@ -10,6 +10,7 @@ import {
   ProductionResultModel,
   ProductionTransferModel,
   StockMovementModel,
+  User,
 } from '@fahrul-store/database';
 import {
   buildProductionSteps,
@@ -105,6 +106,24 @@ function eligibleInputLotFilter(orderId: unknown, step: AnyRecord) {
   }
   return filter;
 }
+function operatorEligibleInputLotFilter(
+  orderId: unknown,
+  step: AnyRecord,
+  operatorId: string,
+) {
+  const ownershipFilters: AnyRecord[] = [
+    { assignedOperator: new mongoose.Types.ObjectId(operatorId) },
+  ];
+  if (String(step.ownerOperator ?? '') === operatorId) {
+    ownershipFilters.push({ assignedOperator: null });
+  }
+  return {
+    $and: [
+      eligibleInputLotFilter(orderId, step),
+      { $or: ownershipFilters },
+    ],
+  };
+}
 function isValidId(value: string) {
   return mongoose.isValidObjectId(value);
 }
@@ -191,6 +210,7 @@ async function finalizeSingleStepOrderIfReady(
       sum + Number(lot.availableQuantity ?? 0),
     0,
   );
+  if (finalGoodQuantity < Number(order.quantity ?? 0)) return false;
   const finalMovementKey = `production-order-final:${String(order._id)}`;
   const existingFinalMovement = await StockMovementModel.findOne({
     idempotencyKey: finalMovementKey,
@@ -309,6 +329,160 @@ router.get('/', async (_req, res) => {
       .json({ success: false, message: 'Gagal mengambil production orders.' });
   }
 });
+
+// Riwayat rinci PO untuk modal pada tab Selesai Admin Produksi.
+router.get('/:id/history', async (req, res) => {
+  const id = String(req.params.id ?? '');
+  if (!isValidId(id))
+    return res.status(400).json({ success: false, message: 'ID production order tidak valid.' });
+  try {
+    const order = (await ProductionOrderModel.findById(id)
+      .populate('batch', 'batchNumber')
+      .populate('product', 'name')
+      .lean()) as AnyRecord | null;
+    if (!order)
+      return res.status(404).json({ success: false, message: 'Production order tidak ditemukan.' });
+
+    const [results, transfers] = await Promise.all([
+      ProductionResultModel.find({ productionOrder: order._id }).sort({ recordedAt: 1 }).lean(),
+      ProductionTransferModel.find({ productionOrder: order._id }).sort({ transferredAt: 1, createdAt: 1 }).lean(),
+    ]);
+    const steps: AnyRecord[] = order.steps ?? [];
+    const lotIds = new Set<string>();
+    const userIds = new Set<string>();
+    for (const result of results as AnyRecord[]) {
+      if (result.operator) userIds.add(String(result.operator));
+      for (const allocation of result.allocations ?? []) {
+        for (const key of ['inputLot', 'goodLot', 'scrapLot'])
+          if (allocation[key]) lotIds.add(String(allocation[key]));
+      }
+    }
+    for (const transfer of transfers as AnyRecord[]) {
+      for (const key of ['sourceLot', 'targetLot'])
+        if (transfer[key]) lotIds.add(String(transfer[key]));
+      for (const key of ['transferredBy', 'assignedOperator'])
+        if (transfer[key]) userIds.add(String(transfer[key]));
+    }
+    for (const step of steps) {
+      if (step.ownerOperator) userIds.add(String(step.ownerOperator));
+      for (const assignment of step.assignments ?? []) {
+        if (assignment.lotId) lotIds.add(String(assignment.lotId));
+        for (const key of ['assignedOperator', 'assignedBy'])
+          if (assignment[key]) userIds.add(String(assignment[key]));
+      }
+    }
+    const [lots, users] = await Promise.all([
+      ProductionLotModel.find({ _id: { $in: [...lotIds].filter(isValidId).map((lotId) => new mongoose.Types.ObjectId(lotId)) } })
+        .select('_id lotCode quantity availableQuantity status assignedOperator parentLot')
+        .lean(),
+      User.find({ _id: { $in: [...userIds].filter(isValidId).map((userId) => new mongoose.Types.ObjectId(userId)) } })
+        .select('_id username')
+        .lean(),
+    ]);
+    const lotById = new Map((lots as AnyRecord[]).map((lot) => [String(lot._id), lot]));
+    const userById = new Map((users as AnyRecord[]).map((user) => [String(user._id), user.username]));
+    const stepById = new Map(steps.map((step) => [String(step._id), step]));
+    const lotCreatorById = new Map<string, string>();
+    for (const step of steps) {
+      for (const assignment of step.assignments ?? []) {
+        if (assignment.lotId && assignment.assignedBy)
+          lotCreatorById.set(
+            String(assignment.lotId),
+            userById.get(String(assignment.assignedBy)) ?? 'Admin',
+          );
+      }
+    }
+    for (const result of results as AnyRecord[]) {
+      for (const allocation of result.allocations ?? []) {
+        for (const key of ['goodLot', 'scrapLot']) {
+          if (allocation[key])
+            lotCreatorById.set(
+              String(allocation[key]),
+              userById.get(String(result.operator)) ?? 'Operator',
+            );
+        }
+      }
+    }
+    for (const transfer of transfers as AnyRecord[]) {
+      if (transfer.targetLot)
+        lotCreatorById.set(
+          String(transfer.targetLot),
+          userById.get(String(transfer.transferredBy)) ?? 'Operator',
+        );
+    }
+    const lotDisplayName = (lotId: unknown) => {
+      const lot = lotById.get(String(lotId));
+      if (!lot) return 'Lot';
+      const creator = lotCreatorById.get(String(lotId)) ?? 'Admin';
+      return `${creator}-${Number(lot.quantity ?? 0)}pcs`;
+    };
+    const resultHistory = (results as AnyRecord[]).map((result) => {
+      const step = stepById.get(String(result.stepId));
+      return {
+        id: String(result._id),
+        processName: step?.processName ?? `Proses ${result.sequence}`,
+        sequence: result.sequence,
+        operatorName: userById.get(String(result.operator)) ?? 'Operator',
+        recordedAt: result.recordedAt,
+        notes: result.notes ?? '',
+        inspectedQuantity: Number(result.inspectedQuantity ?? 0),
+        goodQuantity: Number(result.goodQuantity ?? 0),
+        scrapQuantity: Number(result.scrapQuantity ?? 0),
+        allocations: (result.allocations ?? []).map((allocation: AnyRecord) => ({
+          inputLot: lotDisplayName(allocation.inputLot),
+          quantityProcessed: Number(allocation.quantityProcessed ?? 0),
+          goodQuantity: Number(allocation.goodQuantity ?? 0),
+          scrapQuantity: Number(allocation.scrapQuantity ?? 0),
+          goodLot: allocation.goodLot ? lotDisplayName(allocation.goodLot) : null,
+          scrapLot: allocation.scrapLot ? lotDisplayName(allocation.scrapLot) : null,
+        })),
+      };
+    });
+    const transferHistory = (transfers as AnyRecord[]).map((transfer) => {
+      const sourceStep = stepById.get(String(transfer.sourceStepId));
+      const targetStep =
+        stepById.get(String(transfer.targetStepId)) ??
+        steps.find((step) =>
+          (step.assignments ?? []).some(
+            (assignment: AnyRecord) =>
+              String(assignment.sourceTransfer ?? '') === String(transfer._id),
+          ),
+        );
+      const targetLot = lotById.get(String(transfer.targetLot));
+      const recipientId = String(transfer.assignedOperator ?? targetLot?.assignedOperator ?? '');
+      return {
+        id: String(transfer._id),
+        lotCode: lotDisplayName(transfer.targetLot) !== 'Lot'
+          ? lotDisplayName(transfer.targetLot)
+          : lotDisplayName(transfer.sourceLot),
+        quantity: Number(transfer.quantity ?? 0),
+        fromProcess: sourceStep?.processName ?? 'Produksi',
+        toProcess: targetStep?.processName ?? 'Menunggu proses dipilih',
+        senderName: userById.get(String(transfer.transferredBy)) ?? 'Admin/Operator',
+        recipientName: userById.get(recipientId) ?? 'Operator',
+        transferredAt: transfer.transferredAt ?? transfer.createdAt,
+        notes: transfer.notes ?? '',
+        status: targetStep?.status ?? 'waiting_process_selection',
+      };
+    });
+    return res.json({
+      success: true,
+      data: {
+        orderNumber: order.orderNumber,
+        productName: typeof order.product === 'object' ? order.product?.name : '',
+        orderQuantity: order.quantity,
+        orderStatus: order.status,
+        completedAt: order.completedAt ?? null,
+        resultHistory,
+        transferHistory,
+      },
+    });
+  } catch (error) {
+    console.error('Get production order history:', error);
+    return res.status(500).json({ success: false, message: 'Gagal mengambil riwayat production order.' });
+  }
+});
+
 router.get('/:id', async (req, res) => {
   const id = String(req.params.id ?? '');
   if (!isValidId(id))
@@ -702,18 +876,24 @@ router.post(
             'Proses yang dibatalkan tidak dapat diselesaikan.',
           );
         }
-        if (
+        const operatorId = String(req.user!.userId);
+        const isAssignedOwner =
           actorRole === 'operator' &&
-          String(step.ownerOperator ?? '') !== String(req.user!.userId)
-        ) {
+          String(step.ownerOperator ?? '') === operatorId;
+        const hasLotAssignment = (step.assignments ?? []).some(
+          (assignment: AnyRecord) =>
+            String(assignment.assignedOperator ?? '') === operatorId &&
+            assignment.lotId != null,
+        );
+        if (actorRole === 'operator' && !isAssignedOwner && !hasLotAssignment)
           throw httpError(
             403,
-            'Operator hanya dapat menyelesaikan proses yang dimilikinya.',
+            'Operator hanya dapat menyelesaikan lot yang ditugaskan kepadanya.',
           );
-        }
-
         const remainingInputLot = await ProductionLotModel.findOne(
-          eligibleInputLotFilter(order._id, step),
+          actorRole === 'operator'
+            ? operatorEligibleInputLotFilter(order._id, step, operatorId)
+            : eligibleInputLotFilter(order._id, step),
         )
           .session(session)
           .lean();
@@ -766,8 +946,23 @@ router.post(
           return;
         }
 
-        step.status = 'completed';
-        step.completedAt = new Date();
+        const anyRemainingInput = await ProductionLotModel.findOne(
+          eligibleInputLotFilter(order._id, step),
+        )
+          .session(session)
+          .lean();
+        step.status = anyRemainingInput ? 'partially_completed' : 'completed';
+        step.completedAt = anyRemainingInput ? null : new Date();
+        if (actorRole === 'operator') {
+          for (const assignment of step.assignments ?? []) {
+            if (
+              String(assignment.assignedOperator ?? '') === operatorId &&
+              assignment.lotId
+            ) {
+              assignment.completedAt = new Date();
+            }
+          }
+        }
         order.status = 'in_progress';
         const productionFinished = await finalizeSingleStepOrderIfReady(
           order,
@@ -893,11 +1088,33 @@ router.post('/:id/steps/:stepId/results', async (req: AuthRequest, res) => {
           409,
           'Step yang dibatalkan tidak dapat menerima hasil.',
         );
+      const operatorId = String(req.user!.userId);
+      const operatorOwnsStep =
+        actorRole === 'operator' &&
+        String(step.ownerOperator ?? '') === operatorId;
+      const operatorHasLotAssignment = (step.assignments ?? []).some(
+        (assignment: AnyRecord) =>
+          String(assignment.assignedOperator ?? '') === operatorId &&
+          assignment.lotId != null,
+      );
+      if (
+        actorRole === 'operator' &&
+        !operatorOwnsStep &&
+        !operatorHasLotAssignment
+      ) {
+        throw httpError(
+          403,
+          'Operator hanya dapat mencatat lot yang ditugaskan kepadanya.',
+        );
+      }
+
       // Data lama mungkin telanjur berstatus completed meskipun masih ada input.
       // Izinkan pencatatan lanjutan hanya jika stok input eligible memang tersisa.
       if (step.status === 'completed') {
         const remainingInputLot = await ProductionLotModel.findOne(
-          eligibleInputLotFilter(order._id, step),
+          actorRole === 'operator'
+            ? operatorEligibleInputLotFilter(order._id, step, operatorId)
+            : eligibleInputLotFilter(order._id, step),
         )
           .session(session)
           .lean();
@@ -906,22 +1123,6 @@ router.post('/:id/steps/:stepId/results', async (req: AuthRequest, res) => {
             409,
             'Step sudah selesai dan tidak memiliki input tersisa.',
           );
-      }
-      if (
-        actorRole === 'operator' &&
-        String(step.ownerOperator ?? '') !== String(req.user!.userId)
-      ) {
-        throw httpError(
-          403,
-          'Operator hanya dapat mencatat hasil pada proses yang sudah diklaim sendiri.',
-        );
-      }
-      if (
-        step.ownerOperator != null &&
-        String(step.ownerOperator) !== String(req.user!.userId) &&
-        actorRole === 'operator'
-      ) {
-        throw httpError(403, 'Proses ini dimiliki operator lain.');
       }
       for (const depId of step.dependsOn ?? []) {
         const dep = order.steps.find(
@@ -939,20 +1140,24 @@ router.post('/:id/steps/:stepId/results', async (req: AuthRequest, res) => {
         goodQuantity = 0,
         scrapQuantity = 0;
       for (const [index, a] of input.allocations.entries()) {
-        const inputLot = a.inputLot
-          ? await ProductionLotModel.findOne({
-              _id: a.inputLot,
-              productionOrder: order._id,
-              product: order.product,
-              status: 'active',
-            }).session(session)
-          : step.dependsOn.length === 0
-            ? await ProductionLotModel.findOne({
-                productionOrder: order._id,
-                sourceStepId: null,
-                status: 'active',
-              }).session(session)
-            : null;
+        const inputLotFilter: AnyRecord = {
+          productionOrder: order._id,
+          product: order.product,
+          status: 'active',
+        };
+        if (a.inputLot) inputLotFilter._id = a.inputLot;
+        else if (step.dependsOn.length === 0) inputLotFilter.sourceStepId = null;
+        if (actorRole === 'operator') {
+          inputLotFilter.$or = operatorOwnsStep
+            ? [
+                { assignedOperator: new mongoose.Types.ObjectId(operatorId) },
+                { assignedOperator: null },
+              ]
+            : [{ assignedOperator: new mongoose.Types.ObjectId(operatorId) }];
+        }
+        const inputLot = a.inputLot || step.dependsOn.length === 0
+          ? await ProductionLotModel.findOne(inputLotFilter).session(session)
+          : null;
         if (!inputLot)
           throw httpError(400, 'Input lot wajib valid untuk step ini.');
         const lotKey = String(inputLot._id);
@@ -995,6 +1200,10 @@ router.post('/:id/steps/:stepId/results', async (req: AuthRequest, res) => {
           const lot = new ProductionLotModel({
             productionOrder: order._id,
             product: order.product,
+            assignedOperator:
+              actorRole === 'operator'
+                ? new mongoose.Types.ObjectId(operatorId)
+                : null,
             lotCode: `${prefix}-G`,
             parentLot: inputLot._id,
             sourceStepId: step._id,
@@ -1011,6 +1220,10 @@ router.post('/:id/steps/:stepId/results', async (req: AuthRequest, res) => {
           const lot = new ProductionLotModel({
             productionOrder: order._id,
             product: order.product,
+            assignedOperator:
+              actorRole === 'operator'
+                ? new mongoose.Types.ObjectId(operatorId)
+                : null,
             lotCode: `${prefix}-X`,
             parentLot: inputLot._id,
             sourceStepId: step._id,
@@ -1039,7 +1252,9 @@ router.post('/:id/steps/:stepId/results', async (req: AuthRequest, res) => {
       // input aktif yang belum diproses. Transaksi akan rollback bila ditolak.
       if (input.completeStep) {
         const remainingInputLot = await ProductionLotModel.findOne(
-          eligibleInputLotFilter(order._id, step),
+          actorRole === 'operator'
+            ? operatorEligibleInputLotFilter(order._id, step, operatorId)
+            : eligibleInputLotFilter(order._id, step),
         )
           .session(session)
           .lean();
@@ -1081,8 +1296,23 @@ router.post('/:id/steps/:stepId/results', async (req: AuthRequest, res) => {
       step.quantityScrap = Number(step.quantityScrap ?? 0) + scrapQuantity;
       step.startedAt ??= new Date();
       if (input.completeStep) {
-        step.status = 'completed';
-        step.completedAt = new Date();
+        const anyRemainingInput = await ProductionLotModel.findOne(
+          eligibleInputLotFilter(order._id, step),
+        )
+          .session(session)
+          .lean();
+        step.status = anyRemainingInput ? 'partially_completed' : 'completed';
+        step.completedAt = anyRemainingInput ? null : new Date();
+        if (actorRole === 'operator') {
+          for (const assignment of step.assignments ?? []) {
+            if (
+              String(assignment.assignedOperator ?? '') === operatorId &&
+              assignment.lotId
+            ) {
+              assignment.completedAt = new Date();
+            }
+          }
+        }
       } else {
         step.status = 'partially_completed';
         step.completedAt = null;
@@ -1178,7 +1408,13 @@ router.post(
           throw httpError(404, 'Proses tidak ditemukan pada Production Order.');
         if (
           actorRole === 'operator' &&
-          String(selectedStep.ownerOperator ?? '') !== String(req.user!.userId)
+          String(selectedStep.ownerOperator ?? '') !== String(req.user!.userId) &&
+          !(selectedStep.assignments ?? []).some(
+            (assignment: AnyRecord) =>
+              String(assignment.assignedOperator ?? '') ===
+                String(req.user!.userId) &&
+              assignment.lotId != null,
+          )
         ) {
           throw httpError(
             403,
@@ -1257,6 +1493,12 @@ router.post(
             sum + Number(lot.availableQuantity ?? 0),
           0,
         );
+        if (finalGoodQuantity < Number(order.quantity ?? 0)) {
+          throw httpError(
+            409,
+            `Produksi belum dapat difinalisasi: barang baik ${finalGoodQuantity} dari target ${Number(order.quantity ?? 0)} unit. Produksi tetap berjalan sampai target terpenuhi.`,
+          );
+        }
         // Idempotensi inventori ditentukan oleh StockMovement, bukan oleh
         // order.finalGoodQuantity. Field kuantitas akhir adalah hasil produksi,
         // bukan penanda bahwa inventori sudah pernah ditambah.

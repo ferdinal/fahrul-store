@@ -13,6 +13,7 @@ export type ProductionLot = {
   quantity: number;
   availableQuantity: number;
   sourceStepId?: string | null;
+  assignedOperator?: string | null;
   status?: string;
 };
 
@@ -33,6 +34,8 @@ export type OperatorStep = {
   quantityScrap?: number;
   assignments?: Array<{
     assignedOperator?: string;
+    lotId?: string | null;
+    completedAt?: string | null;
     quantity?: number;
     sourceTransfer?: string;
     assignedAt?: string;
@@ -54,6 +57,7 @@ export type OperatorWorkItem = {
   order: OperatorOrder;
   step: OperatorStep;
   inputLots: ProductionLot[];
+  assignedQuantity?: number;
   outputLots?: ProductionLot[];
   outputLotsTransferred?: boolean;
   availableQuantity: number;
@@ -72,10 +76,30 @@ export type IncomingTransfer = {
     assignedOperator?: string;
     transferredAt?: string;
     notes?: string;
+    senderName?: string;
+    lotName?: string;
   };
   order: OperatorOrder;
   sourceStep: OperatorStep | null;
   eligibleSteps: OperatorStep[];
+};
+
+export type OperatorTransferHistory = {
+  orderNumber: string;
+  stepName?: string;
+  history: Array<{
+    id: string;
+    direction: 'incoming' | 'outgoing';
+    lotName: string;
+    quantity: number;
+    transferredAt?: string;
+    senderName: string;
+    recipientName: string;
+    sourceProcess: string;
+    targetProcess: string | null;
+    currentOperatorName: string;
+    lastStatus: string;
+  }>;
 };
 
 type ApiResponse<T> = { success: boolean; message?: string; data: T };
@@ -124,6 +148,16 @@ export async function getOperators(): Promise<OperatorUser[]> {
 export async function getIncomingTransfers(): Promise<IncomingTransfer[]> {
   const response = await apiFetch<ApiResponse<IncomingTransfer[]>>(
     '/api/operator-work/incoming-transfers',
+  );
+  return response.data;
+}
+
+export async function getOperatorTransferHistory(
+  orderId: string,
+  stepId: string,
+): Promise<OperatorTransferHistory> {
+  const response = await apiFetch<ApiResponse<OperatorTransferHistory>>(
+    `/api/operator-work/orders/${orderId}/steps/${stepId}/transfer-history`,
   );
   return response.data;
 }

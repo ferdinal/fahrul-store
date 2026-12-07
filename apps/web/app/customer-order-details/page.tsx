@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { AdminHeader } from '@/components/layout/AdminHeader';
+import { DatePicker } from '@/components/ui/DatePicker';
 
 import {
   fulfillCustomerOrder,
@@ -21,6 +22,7 @@ import {
 type SortKey =
   | 'packagingCode'
   | 'orderNumber'
+  | 'orderDate'
   | 'buyer'
   | 'version'
   | 'body'
@@ -37,6 +39,7 @@ type SortDirection = 'asc' | 'desc';
 type Filters = {
   packagingCode: string;
   orderNumber: string;
+  orderDate: string;
   buyer: string;
   version: string;
   body: string;
@@ -61,6 +64,7 @@ type FulfillmentState = Record<string, number>;
 const emptyFilters: Filters = {
   packagingCode: '',
   orderNumber: '',
+  orderDate: '',
   buyer: '',
   version: '',
   body: '',
@@ -79,6 +83,17 @@ function getBuyerName(order: CustomerOrder): string {
 
 function getShippingType(value: string): string {
   return value.split(' - ')[0].trim();
+}
+
+function getOrderDateInputValue(value: string): string {
+  return String(value ?? '').slice(0, 10);
+}
+
+function formatOrderDate(value: string): string {
+  const dateValue = getOrderDateInputValue(value);
+  if (!dateValue) return '-';
+  const date = new Date(`${dateValue}T00:00:00`);
+  return Number.isNaN(date.getTime()) ? '-' : date.toLocaleDateString('id-ID');
 }
 
 function normalizeSearchValue(value: unknown): string {
@@ -241,6 +256,7 @@ export default function CustomerOrderDetailsPage() {
       const searchableValues = [
         order.packagingCode,
         order.orderNumber,
+        formatOrderDate(order.orderDate),
         buyer,
         item.productName,
         item.productOptionName,
@@ -270,6 +286,13 @@ export default function CustomerOrderDetailsPage() {
       }
 
       if (!matchesFilter(order.orderNumber, filters.orderNumber)) {
+        return false;
+      }
+
+      if (
+        filters.orderDate &&
+        getOrderDateInputValue(order.orderDate) !== filters.orderDate
+      ) {
         return false;
       }
 
@@ -329,6 +352,11 @@ export default function CustomerOrderDetailsPage() {
         case 'orderNumber':
           aValue = a.order.orderNumber;
           bValue = b.order.orderNumber;
+          break;
+
+        case 'orderDate':
+          aValue = getOrderDateInputValue(a.order.orderDate);
+          bValue = getOrderDateInputValue(b.order.orderDate);
           break;
 
         case 'buyer':
@@ -620,12 +648,13 @@ export default function CustomerOrderDetailsPage() {
 
         <div className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900/70">
           <div className="overflow-x-auto">
-            <table className="min-w-[1800px] w-full border-collapse text-sm">
+            <table className="min-w-[1920px] w-full border-collapse text-sm">
               <thead>
                 <tr className="border-b border-slate-800 bg-slate-950">
                   {[
                     ['packagingCode', 'Packing No.'],
                     ['orderNumber', 'Order No.'],
+                    ['orderDate', 'Order Date'],
                     ['buyer', 'Buyer'],
                     ['version', 'Version'],
                     ['body', 'Body'],
@@ -650,15 +679,23 @@ export default function CustomerOrderDetailsPage() {
                         {renderSortIndicator(key as SortKey)}
                       </button>
 
-                      <input
-                        type="text"
-                        value={filters[key as keyof Filters]}
-                        onChange={(event) =>
-                          updateFilter(key as keyof Filters, event.target.value)
-                        }
-                        placeholder="Filter"
-                        className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white outline-none focus:border-blue-500"
-                      />
+                      {key === 'orderDate' ? (
+                        <DatePicker
+                          value={filters.orderDate}
+                          onChange={(value) => updateFilter('orderDate', value)}
+                          placeholder="Pilih tanggal"
+                        />
+                      ) : (
+                        <input
+                          type="text"
+                          value={filters[key as keyof Filters]}
+                          onChange={(event) =>
+                            updateFilter(key as keyof Filters, event.target.value)
+                          }
+                          placeholder="Filter"
+                          className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white outline-none focus:border-blue-500"
+                        />
+                      )}
                     </th>
                   ))}
 
@@ -676,7 +713,7 @@ export default function CustomerOrderDetailsPage() {
                 {filteredRows.length === 0 ? (
                   <tr>
                     <td
-                      colSpan={13}
+                      colSpan={14}
                       className="p-10 text-center text-slate-500"
                     >
                       {rows.length === 0
@@ -733,6 +770,10 @@ export default function CustomerOrderDetailsPage() {
                           >
                             {order.orderNumber}
                           </button>
+                        </td>
+
+                        <td className="border-r border-slate-800 p-3 align-top text-slate-300">
+                          {formatOrderDate(order.orderDate)}
                         </td>
 
                         <td className="border-r border-slate-800 p-3 align-top">

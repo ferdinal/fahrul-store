@@ -15,6 +15,15 @@ const productionLotSchema = new Schema(
       required: true,
     },
 
+    // Operator yang menerima lot ini untuk mengerjakan proses berikutnya.
+    // null berarti lot belum dialokasikan secara khusus.
+    assignedOperator: {
+      type: Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+      index: true,
+    },
+
     lotCode: {
       type: String,
       required: true,
