@@ -404,7 +404,7 @@ router.get('/mine', async (req: AuthRequest, res) => {
         if (!ownsStep && operatorAssignments.length === 0) continue;
 
         const inputLotHistoryQuery = stepInputLotQuery(order._id, step);
-        delete inputLotHistoryQuery.availableQuantity;
+        Reflect.deleteProperty(inputLotHistoryQuery, 'availableQuantity');
         const allInputLots = (await ProductionLotModel.find(
           inputLotHistoryQuery,
         )
@@ -850,14 +850,14 @@ router.post(
 
         // Transfer hanya boleh mengambil output baik yang benar-benar dihasilkan
         // oleh proses sumber; root lot/input dependency tidak boleh ditransfer.
-        const sourceLot = await ProductionLotModel.findOne({
+        const sourceLot = (await ProductionLotModel.findOne({
           _id: oid(input.sourceLotId),
           productionOrder: order._id,
           sourceStepId: sourceStep._id,
           sourceResult: { $ne: null },
           status: 'active',
           availableQuantity: { $gt: 0 },
-        }).session(session);
+        }).session(session)) as AnyRecord | null;
 
         if (!sourceLot) {
           throw httpError(
@@ -1265,7 +1265,7 @@ router.post(
             'Proses sumber transfer tidak ditemukan pada Production Order.',
           );
         }
-        const targetLot = await ProductionLotModel.findOne({
+        const targetLot = (await ProductionLotModel.findOne({
           _id: transfer.targetLot,
           productionOrder: order._id,
           sourceStepId: sourceStep._id,
@@ -1273,7 +1273,7 @@ router.post(
           assignedOperator: oid(operatorId),
           status: 'active',
           availableQuantity: { $gt: 0 },
-        }).session(session);
+        }).session(session)) as AnyRecord | null;
         if (!targetLot)
           throw httpError(
             409,
