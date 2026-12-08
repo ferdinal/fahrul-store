@@ -251,6 +251,67 @@ function isFinalStep(steps: AnyRecord[], stepId: string) {
   );
 }
 
+function getUniqueFinishedGoodQuantity(lots: AnyRecord[]) {
+  // Lot akhir dari beberapa step dapat mewakili unit PO yang sama ketika
+  // operator mengerjakan proses dalam cabang/urutan berbeda. Jumlahkan pecahan
+  // lot di tiap step, lalu gunakan total terkecil agar unit yang sama tidak
+  // dihitung ulang untuk setiap step.
+  const quantitiesByStep = new Map<string, number>();
+  for (const lot of lots) {
+    const stepId = lot.sourceStepId ? String(lot.sourceStepId) : String(lot._id);
+    quantitiesByStep.set(
+      stepId,
+      (quantitiesByStep.get(stepId) ?? 0) + Math.max(0, Number(lot.availableQuantity ?? 0)),
+    );
+  }
+
+  const stepQuantities = [...quantitiesByStep.values()];
+  return stepQuantities.length > 1
+    ? Math.min(...stepQuantities)
+    : (stepQuantities[0] ?? 0);
+}
+
+function logFinishedGoodCalculation(
+  order: AnyRecord,
+  lots: AnyRecord[],
+  quantity: number,
+  source: string,
+) {
+  const lotsByStep = new Map<string, AnyRecord[]>();
+  for (const lot of lots) {
+    const stepId = lot.sourceStepId ? String(lot.sourceStepId) : String(lot._id);
+    const stepLots = lotsByStep.get(stepId) ?? [];
+    stepLots.push(lot);
+    lotsByStep.set(stepId, stepLots);
+  }
+
+  const details = {
+    source,
+    orderId: String(order._id),
+    orderNumber: order.orderNumber,
+    orderQuantity: Number(order.quantity ?? 0),
+    productId: String(order.product?._id ?? order.product),
+    finalGoodQuantity: quantity,
+    rule: lotsByStep.size > 1 ? 'minimum-total-across-steps' : 'sum-single-step',
+    stepTotals: [...lotsByStep.entries()].map(([stepId, stepLots]) => ({
+      stepId,
+      quantity: stepLots.reduce(
+        (sum, lot) => sum + Math.max(0, Number(lot.availableQuantity ?? 0)),
+        0,
+      ),
+      lots: stepLots.map((lot) => ({
+        lotId: String(lot._id),
+        lotCode: lot.lotCode,
+        parentLotId: lot.parentLot ? String(lot.parentLot) : null,
+        sourceStepId: lot.sourceStepId ? String(lot.sourceStepId) : null,
+        sourceResultId: lot.sourceResult ? String(lot.sourceResult) : null,
+        availableQuantity: Number(lot.availableQuantity ?? 0),
+      })),
+    })),
+  };
+  console.info('[FG QUANTITY CALCULATION]', JSON.stringify(details, null, 2));
+}
+
 async function finalizeProductionOrderIfReady(
   order: AnyRecord,
   session: mongoose.ClientSession,
@@ -444,11 +505,8 @@ async function finalizeProductionOrderIfReady(
     );
   }
 
-  const finalGoodQuantity = finalLots.reduce(
-    (sum: number, lot: AnyRecord) =>
-      sum + Number(lot.availableQuantity ?? 0),
-    0,
-  );
+  const finalGoodQuantity = getUniqueFinishedGoodQuantity(finalLots);
+  logFinishedGoodCalculation(order, finalLots, finalGoodQuantity, 'automatic-finalization');
   if (finalGoodQuantity <= 0) {
     return block('Tidak ada lot hasil baik yang tersedia untuk dimasukkan ke FG.');
   }
@@ -2172,11 +2230,8 @@ router.post(
             `Produksi belum dapat difinalisasi: lot input ${String((unprocessedLot as AnyRecord).lotCode ?? '')} masih memiliki ${Number((unprocessedLot as AnyRecord).availableQuantity ?? 0)} unit.`,
           );
         }
-        const finalGoodQuantity = finalLots.reduce(
-          (sum: number, lot: AnyRecord) =>
-            sum + Number(lot.availableQuantity ?? 0),
-          0,
-        );
+        const finalGoodQuantity = getUniqueFinishedGoodQuantity(finalLots);
+        logFinishedGoodCalculation(order, finalLots, finalGoodQuantity, 'admin-finalization');
         // Idempotensi inventori ditentukan oleh StockMovement, bukan oleh
         // order.finalGoodQuantity. Field kuantitas akhir adalah hasil produksi,
         // bukan penanda bahwa inventori sudah pernah ditambah.

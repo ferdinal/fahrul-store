@@ -204,6 +204,28 @@ async function createRootLot(order, session) {
 function isFinalStep(steps, stepId) {
     return !steps.some((step) => (step.dependsOn ?? []).some((dependency) => String(dependency) === stepId));
 }
+function getUniqueFinishedGoodQuantity(lots) {
+    // Beberapa proses paralel dapat menghasilkan lot saudara dari input fisik
+    // yang sama. Kuantitas antar step tersebut adalah representasi unit yang
+    // sama, bukan stok yang boleh dijumlahkan. Lot dari step yang sama tetap
+    // dijumlahkan karena bisa berasal dari pecahan/rekaman input yang berbeda.
+    const quantitiesByParent = new Map();
+    for (const lot of lots) {
+        const parentId = lot.parentLot ? String(lot.parentLot) : String(lot._id);
+        const stepId = lot.sourceStepId ? String(lot.sourceStepId) : String(lot._id);
+        const byStep = quantitiesByParent.get(parentId) ?? new Map();
+        byStep.set(stepId, (byStep.get(stepId) ?? 0) + Math.max(0, Number(lot.availableQuantity ?? 0)));
+        quantitiesByParent.set(parentId, byStep);
+    }
+    let total = 0;
+    for (const byStep of quantitiesByParent.values()) {
+        const stepQuantities = [...byStep.values()];
+        total += stepQuantities.length > 1
+            ? Math.min(...stepQuantities)
+            : (stepQuantities[0] ?? 0);
+    }
+    return total;
+}
 async function finalizeProductionOrderIfReady(order, session, diagnostics) {
     const block = (reason) => {
         if (diagnostics)
@@ -368,7 +390,7 @@ async function finalizeProductionOrderIfReady(order, session, diagnostics) {
     if (unprocessedLot) {
         return block(`Lot ${String(unprocessedLot.lotCode ?? unprocessedLot._id)} masih memiliki input tersedia yang belum menjadi hasil proses.`);
     }
-    const finalGoodQuantity = finalLots.reduce((sum, lot) => sum + Number(lot.availableQuantity ?? 0), 0);
+    const finalGoodQuantity = getUniqueFinishedGoodQuantity(finalLots);
     if (finalGoodQuantity <= 0) {
         return block('Tidak ada lot hasil baik yang tersedia untuk dimasukkan ke FG.');
     }
@@ -1762,7 +1784,7 @@ router.post('/:id/steps/:stepId/complete-production', async (req, res) => {
             if (unprocessedLot) {
                 throw httpError(409, `Produksi belum dapat difinalisasi: lot input ${String(unprocessedLot.lotCode ?? '')} masih memiliki ${Number(unprocessedLot.availableQuantity ?? 0)} unit.`);
             }
-            const finalGoodQuantity = finalLots.reduce((sum, lot) => sum + Number(lot.availableQuantity ?? 0), 0);
+            const finalGoodQuantity = getUniqueFinishedGoodQuantity(finalLots);
             // Idempotensi inventori ditentukan oleh StockMovement, bukan oleh
             // order.finalGoodQuantity. Field kuantitas akhir adalah hasil produksi,
             // bukan penanda bahwa inventori sudah pernah ditambah.
