@@ -5,17 +5,19 @@ import { CustomerOrderModel, ProductModel, FinishedGoodsInventoryModel, StockMov
 import { authenticate, requireAdmin } from '../middlewares/auth.middleware.js';
 import { generatePackagingCode } from '../utils/generate-packaging-code.js';
 import { generateOrderNumber } from '../utils/generate-order-number.js';
-import { normalizeProductName, parseBigCartelCsv, } from '../utils/big-cartel-csv.js';
+import { normalizeProductName, parseBigCartelFile, } from '../utils/big-cartel-csv.js';
 const upload = multer({
     storage: multer.memoryStorage(),
     limits: {
         fileSize: 5 * 1024 * 1024,
     },
     fileFilter: (_req, file, callback) => {
-        const isCsv = file.mimetype === 'text/csv' ||
-            file.originalname.toLowerCase().endsWith('.csv');
-        if (!isCsv) {
-            callback(new Error('File harus berupa CSV'));
+        const filename = file.originalname.toLowerCase();
+        const isSupportedFile = filename.endsWith('.csv') ||
+            filename.endsWith('.xlsx') ||
+            filename.endsWith('.xls');
+        if (!isSupportedFile) {
+            callback(new Error('File harus berupa CSV, XLSX, atau XLS'));
             return;
         }
         callback(null, true);
@@ -26,6 +28,71 @@ function parseCustomerOrderDate(value) {
     if (!normalized) {
         throw new Error('Order date kosong');
     }
+    // Format Big Cartel: 22-Oct-2026 7:03 PM WIB
+    const monthNameWibMatch = normalized.match(/^(\d{1,2})[-\s]([A-Za-z]{3,9})[-\s](\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)\s+WIB$/i);
+    if (monthNameWibMatch) {
+        const day = Number(monthNameWibMatch[1]);
+        const monthName = monthNameWibMatch[2]?.toLowerCase();
+        if (!monthName) {
+            throw new Error(`Order date tidak valid: "${value}"`);
+        }
+        const year = Number(monthNameWibMatch[3]);
+        let hour = Number(monthNameWibMatch[4]);
+        const minute = Number(monthNameWibMatch[5]);
+        const second = Number(monthNameWibMatch[6] ?? 0);
+        const period = monthNameWibMatch[7]?.toUpperCase();
+        const months = {
+            jan: 0,
+            january: 0,
+            feb: 1,
+            february: 1,
+            mar: 2,
+            march: 2,
+            apr: 3,
+            april: 3,
+            may: 4,
+            jun: 5,
+            june: 5,
+            jul: 6,
+            july: 6,
+            aug: 7,
+            august: 7,
+            sep: 8,
+            sept: 8,
+            september: 8,
+            oct: 9,
+            october: 9,
+            nov: 10,
+            november: 10,
+            dec: 11,
+            december: 11,
+        };
+        const month = months[monthName];
+        if (month === undefined ||
+            day < 1 ||
+            day > 31 ||
+            hour < 1 ||
+            hour > 12 ||
+            minute < 0 ||
+            minute > 59 ||
+            second < 0 ||
+            second > 59 ||
+            !period) {
+            throw new Error(`Order date tidak valid: "${value}"`);
+        }
+        if (period === 'PM' && hour !== 12)
+            hour += 12;
+        if (period === 'AM' && hour === 12)
+            hour = 0;
+        const date = new Date(Date.UTC(year, month, day, hour - 7, minute, second));
+        if (date.getUTCFullYear() !== year ||
+            date.getUTCMonth() !== month ||
+            date.getUTCDate() !== day) {
+            throw new Error(`Order date tidak valid: "${value}"`);
+        }
+        return date;
+    }
+    // Format Big Cartel: 2026-10-22 7:03 PM WIB
     const isoWibMatch = normalized.match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)\s+WIB$/i);
     if (isoWibMatch) {
         const year = Number(isoWibMatch[1]);
@@ -35,23 +102,78 @@ function parseCustomerOrderDate(value) {
         const minute = Number(isoWibMatch[5]);
         const second = Number(isoWibMatch[6] ?? 0);
         const period = isoWibMatch[7]?.toUpperCase();
-        if (period === 'PM' && hour !== 12) {
+        if (month < 1 ||
+            month > 12 ||
+            day < 1 ||
+            day > 31 ||
+            hour < 1 ||
+            hour > 12 ||
+            minute < 0 ||
+            minute > 59 ||
+            second < 0 ||
+            second > 59 ||
+            !period) {
+            throw new Error(`Order date tidak valid: "${value}"`);
+        }
+        if (period === 'PM' && hour !== 12)
             hour += 12;
-        }
-        if (period === 'AM' && hour === 12) {
+        if (period === 'AM' && hour === 12)
             hour = 0;
-        }
-        const utcTimestamp = Date.UTC(year, month - 1, day, hour - 7, minute, second);
-        const date = new Date(utcTimestamp);
-        if (Number.isNaN(date.getTime())) {
+        const date = new Date(Date.UTC(year, month - 1, day, hour - 7, minute, second));
+        const checkDate = new Date(Date.UTC(year, month - 1, day));
+        if (checkDate.getUTCFullYear() !== year ||
+            checkDate.getUTCMonth() !== month - 1 ||
+            checkDate.getUTCDate() !== day) {
             throw new Error(`Order date tidak valid: "${value}"`);
         }
         return date;
     }
+    // Format Big Cartel: 10/22/26 7:03 PM WIB (MM/DD/YY)
+    const numericDateWibMatch = normalized.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)\s+WIB$/i);
+    if (numericDateWibMatch) {
+        const month = Number(numericDateWibMatch[1]);
+        const day = Number(numericDateWibMatch[2]);
+        let year = Number(numericDateWibMatch[3]);
+        let hour = Number(numericDateWibMatch[4]);
+        const minute = Number(numericDateWibMatch[5]);
+        const second = Number(numericDateWibMatch[6] ?? 0);
+        const period = numericDateWibMatch[7]?.toUpperCase();
+        // Ubah tahun 2 digit menjadi 4 digit.
+        if (year < 100) {
+            year += year <= 49 ? 2000 : 1900;
+        }
+        if (month < 1 ||
+            month > 12 ||
+            day < 1 ||
+            day > 31 ||
+            hour < 1 ||
+            hour > 12 ||
+            minute < 0 ||
+            minute > 59 ||
+            second < 0 ||
+            second > 59 ||
+            !period) {
+            throw new Error(`Order date tidak valid: "${value}"`);
+        }
+        if (period === 'PM' && hour !== 12)
+            hour += 12;
+        if (period === 'AM' && hour === 12)
+            hour = 0;
+        const checkDate = new Date(Date.UTC(year, month - 1, day));
+        if (checkDate.getUTCFullYear() !== year ||
+            checkDate.getUTCMonth() !== month - 1 ||
+            checkDate.getUTCDate() !== day) {
+            throw new Error(`Order date tidak valid: "${value}"`);
+        }
+        // WIB = UTC+7.
+        return new Date(Date.UTC(year, month - 1, day, hour - 7, minute, second));
+    }
+    // Coba parsing native untuk format tanggal lain.
     const nativeDate = new Date(normalized);
     if (!Number.isNaN(nativeDate.getTime())) {
         return nativeDate;
     }
+    // Format US: MM/DD/YYYY atau MM/DD/YYYY 7:03 PM
     const usMatch = normalized.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?)?$/i);
     if (usMatch) {
         const month = Number(usMatch[1]);
@@ -61,14 +183,26 @@ function parseCustomerOrderDate(value) {
         const minute = Number(usMatch[5] ?? 0);
         const second = Number(usMatch[6] ?? 0);
         const period = usMatch[7]?.toUpperCase();
-        if (period === 'PM' && hour !== 12) {
+        if (month < 1 ||
+            month > 12 ||
+            day < 1 ||
+            day > 31 ||
+            hour < 0 ||
+            hour > 12 ||
+            minute < 0 ||
+            minute > 59 ||
+            second < 0 ||
+            second > 59) {
+            throw new Error(`Order date tidak valid: "${value}"`);
+        }
+        if (period === 'PM' && hour !== 12)
             hour += 12;
-        }
-        if (period === 'AM' && hour === 12) {
+        if (period === 'AM' && hour === 12)
             hour = 0;
-        }
         const date = new Date(year, month - 1, day, hour, minute, second);
-        if (!Number.isNaN(date.getTime())) {
+        if (date.getFullYear() === year &&
+            date.getMonth() === month - 1 &&
+            date.getDate() === day) {
             return date;
         }
     }
@@ -109,6 +243,7 @@ const customerOrderItemSchema = z.object({
  */
 const customerOrderSchema = z.object({
     orderNumber: z.string().trim().min(1, 'Order number wajib diisi'),
+    orderBy: z.string().trim().min(1, 'Order By wajib diisi').optional(),
     buyer: z.object({
         firstName: z.string().trim().optional(),
         lastName: z.string().trim().optional(),
@@ -183,23 +318,13 @@ const createCustomerOrderSchema = z.object({
 });
 const fulfillmentItemSchema = z.object({
     itemId: z.string().trim().min(1, 'Item ID wajib diisi'),
-    quantity: z.number().int().min(1, 'Quantity minimal 1'),
+    // Jumlah fulfillment akhir; 0 diperbolehkan untuk mengembalikan semua unit.
+    quantity: z.number().int().min(0, 'Fulfillment quantity tidak boleh negatif'),
 });
 const fulfillmentSchema = z.object({
     items: z
         .array(fulfillmentItemSchema)
         .min(1, 'Minimal satu item harus dipenuhi'),
-});
-const allocationSchema = z.object({
-    items: z
-        .array(z.object({
-        itemId: z.string().min(1, 'Item ID wajib diisi'),
-        quantity: z
-            .number()
-            .int()
-            .min(0, 'Allocation quantity tidak boleh negatif'),
-    }))
-        .min(1, 'Minimal satu item harus dialokasikan'),
 });
 /**
  * GET /api/customer-orders
@@ -232,15 +357,14 @@ router.post('/import/preview', upload.single('file'), async (req, res) => {
         if (!req.file) {
             return res.status(400).json({
                 success: false,
-                message: 'File CSV wajib diupload',
+                message: 'File CSV atau Excel wajib diupload',
             });
         }
-        const csv = req.file.buffer.toString('utf-8');
-        const orders = parseBigCartelCsv(csv);
+        const orders = parseBigCartelFile(req.file.buffer, req.file.originalname);
         if (orders.length === 0) {
             return res.status(400).json({
                 success: false,
-                message: 'CSV tidak memiliki data order',
+                message: 'File tidak memiliki data order',
             });
         }
         const products = await ProductModel.find({})
@@ -373,10 +497,10 @@ router.post('/import/preview', upload.single('file'), async (req, res) => {
         });
     }
     catch (error) {
-        console.error('Customer order CSV preview error:', error);
+        console.error('Customer order import preview error:', error);
         return res.status(400).json({
             success: false,
-            message: error instanceof Error ? error.message : 'Gagal memproses CSV',
+            message: error instanceof Error ? error.message : 'Gagal memproses file import',
         });
     }
 });
@@ -389,7 +513,7 @@ router.post('/import', upload.single('file'), async (req, res) => {
         if (!req.file) {
             return res.status(400).json({
                 success: false,
-                message: 'File CSV wajib diupload',
+                message: 'File CSV atau Excel wajib diupload',
             });
         }
         const fulfillmentDueDate = typeof req.body.fulfillmentDueDate === 'string'
@@ -408,12 +532,74 @@ router.post('/import', upload.single('file'), async (req, res) => {
                 message: 'Fulfillment Due Date tidak valid',
             });
         }
-        const csv = req.file.buffer.toString('utf-8');
-        const orders = parseBigCartelCsv(csv);
+        // Frontend mengirim nomor order yang masih tersisa dan valid di preview.
+        // Jangan proses seluruh CSV lagi, karena order yang dihapus dari preview
+        // masih ada di file CSV asli.
+        const rawOrderNumbers = req.body.orderNumbersToImport;
+        let orderNumbersToImport = [];
+        if (Array.isArray(rawOrderNumbers)) {
+            orderNumbersToImport = rawOrderNumbers
+                .flatMap((value) => {
+                if (typeof value !== 'string')
+                    return [];
+                try {
+                    const parsed = JSON.parse(value);
+                    return Array.isArray(parsed) ? parsed : [value];
+                }
+                catch {
+                    return [value];
+                }
+            })
+                .filter((value) => typeof value === 'string')
+                .map((value) => value.trim())
+                .filter(Boolean);
+        }
+        else if (typeof rawOrderNumbers === 'string') {
+            try {
+                const parsed = JSON.parse(rawOrderNumbers);
+                if (Array.isArray(parsed)) {
+                    orderNumbersToImport = parsed
+                        .filter((value) => typeof value === 'string')
+                        .map((value) => value.trim())
+                        .filter(Boolean);
+                }
+            }
+            catch {
+                // Fallback untuk client yang mengirim nomor order satu per satu
+                // dalam satu string dipisahkan koma.
+                orderNumbersToImport = rawOrderNumbers
+                    .split(',')
+                    .map((value) => value.trim())
+                    .filter(Boolean);
+            }
+        }
+        orderNumbersToImport = [...new Set(orderNumbersToImport)];
+        if (orderNumbersToImport.length === 0) {
+            return res.status(400).json({
+                success: false,
+                message: 'Daftar order untuk diimport kosong. Silakan preview ulang dan pilih order valid.',
+            });
+        }
+        const parsedOrders = parseBigCartelFile(req.file.buffer, req.file.originalname);
+        if (parsedOrders.length === 0) {
+            return res.status(400).json({
+                success: false,
+                message: 'File tidak memiliki data order',
+            });
+        }
+        const selectedOrderNumbers = new Set(orderNumbersToImport);
+        const orders = parsedOrders.filter((order) => selectedOrderNumbers.has(order.orderNumber));
         if (orders.length === 0) {
             return res.status(400).json({
                 success: false,
-                message: 'CSV tidak memiliki data order',
+                message: 'Tidak ada order dari daftar preview yang ditemukan di file CSV. Silakan preview ulang.',
+            });
+        }
+        const missingOrderNumbers = orderNumbersToImport.filter((orderNumber) => !parsedOrders.some((order) => order.orderNumber === orderNumber));
+        if (missingOrderNumbers.length > 0) {
+            return res.status(400).json({
+                success: false,
+                message: `Order berikut tidak ditemukan di file CSV: ${missingOrderNumbers.join(', ')}`,
             });
         }
         const products = await ProductModel.find({})
@@ -518,13 +704,20 @@ router.post('/import', upload.single('file'), async (req, res) => {
                             `${item.productOptionName || item.productName}`,
                     });
                 }
+                // Beberapa baris CSV dapat tidak memiliki option name.
+                // Schema CustomerOrder mewajibkan productOptionName, jadi gunakan
+                // fallback yang stabil agar item tetap valid.
+                const productOptionName = String(item.productOptionName ?? '').trim() ||
+                    String(item.productName ?? '').trim() ||
+                    String(product.version ?? '').trim() ||
+                    String(product.body ?? '').trim() ||
+                    product.name;
                 items.push({
                     product: product._id,
                     productName: product.name,
-                    productOptionName: item.productOptionName,
+                    productOptionName,
                     quantity: item.quantity,
                     fulfilledQuantity: 0,
-                    allocatedQuantity: 0,
                     price: item.price,
                     total: item.total,
                 });
@@ -601,7 +794,7 @@ router.post('/import', upload.single('file'), async (req, res) => {
         });
     }
     catch (error) {
-        console.error('Customer order CSV import error:', error);
+        console.error('Customer order import error:', error);
         return res.status(500).json({
             success: false,
             message: error instanceof Error
@@ -611,172 +804,11 @@ router.post('/import', upload.single('file'), async (req, res) => {
     }
 });
 /**
- * POST /api/customer-orders/:id/allocate
- */
-router.post('/:id/allocate', async (req, res) => {
-    const session = await mongoose.startSession();
-    try {
-        const { id } = req.params;
-        const parsed = allocationSchema.safeParse(req.body);
-        if (!parsed.success) {
-            return res.status(400).json({
-                success: false,
-                message: parsed.error.issues[0]?.message ?? 'Data allocation tidak valid',
-            });
-        }
-        session.startTransaction();
-        const order = await CustomerOrderModel.findById(id).session(session);
-        if (!order) {
-            await session.abortTransaction();
-            return res.status(404).json({
-                success: false,
-                message: 'Customer order tidak ditemukan',
-            });
-        }
-        if (order.status === 'cancelled') {
-            await session.abortTransaction();
-            return res.status(400).json({
-                success: false,
-                message: 'Customer order yang sudah cancelled tidak dapat dialokasikan',
-            });
-        }
-        if (order.status === 'fulfilled') {
-            await session.abortTransaction();
-            return res.status(400).json({
-                success: false,
-                message: 'Customer order sudah fully fulfilled',
-            });
-        }
-        const itemIds = parsed.data.items.map((item) => item.itemId);
-        if (new Set(itemIds).size !== itemIds.length) {
-            await session.abortTransaction();
-            return res.status(400).json({
-                success: false,
-                message: 'Item yang sama tidak boleh dikirim lebih dari satu kali',
-            });
-        }
-        for (const requestItem of parsed.data.items) {
-            const orderItem = order.items.find((item) => item._id.toString() === requestItem.itemId);
-            if (!orderItem) {
-                await session.abortTransaction();
-                return res.status(400).json({
-                    success: false,
-                    message: `Order item tidak ditemukan: ${requestItem.itemId}`,
-                });
-            }
-            const remainingToFulfill = orderItem.quantity - orderItem.fulfilledQuantity;
-            const maxAllocation = remainingToFulfill;
-            if (requestItem.quantity > maxAllocation) {
-                await session.abortTransaction();
-                return res.status(400).json({
-                    success: false,
-                    message: `Allocation quantity untuk ${orderItem.productName} ` +
-                        `melebihi remaining quantity (${maxAllocation})`,
-                });
-            }
-            const currentAllocation = orderItem.allocatedQuantity ?? 0;
-            const allocationDelta = requestItem.quantity - currentAllocation;
-            if (allocationDelta === 0) {
-                continue;
-            }
-            const inventory = await FinishedGoodsInventoryModel.findOne({
-                product: orderItem.product,
-            }).session(session);
-            if (!inventory) {
-                await session.abortTransaction();
-                return res.status(400).json({
-                    success: false,
-                    message: `Inventory ${orderItem.productName} tidak ditemukan`,
-                });
-            }
-            if (allocationDelta > 0) {
-                const updatedInventory = await FinishedGoodsInventoryModel.findOneAndUpdate({
-                    _id: inventory._id,
-                    $expr: {
-                        $gte: [
-                            {
-                                $subtract: [
-                                    '$quantity',
-                                    {
-                                        $ifNull: ['$allocatedQuantity', 0],
-                                    },
-                                ],
-                            },
-                            allocationDelta,
-                        ],
-                    },
-                }, {
-                    $inc: {
-                        allocatedQuantity: allocationDelta,
-                    },
-                }, {
-                    new: true,
-                    session,
-                });
-                if (!updatedInventory) {
-                    await session.abortTransaction();
-                    return res.status(400).json({
-                        success: false,
-                        message: `Stok ${orderItem.productName} tidak cukup untuk allocation. ` +
-                            `Available stock: ${Math.max(inventory.quantity - (inventory.allocatedQuantity ?? 0), 0)}`,
-                    });
-                }
-            }
-            else {
-                const releaseQuantity = Math.abs(allocationDelta);
-                const updatedInventory = await FinishedGoodsInventoryModel.findOneAndUpdate({
-                    _id: inventory._id,
-                    allocatedQuantity: {
-                        $gte: releaseQuantity,
-                    },
-                }, {
-                    $inc: {
-                        allocatedQuantity: -releaseQuantity,
-                    },
-                }, {
-                    new: true,
-                    session,
-                });
-                if (!updatedInventory) {
-                    await session.abortTransaction();
-                    return res.status(400).json({
-                        success: false,
-                        message: `Allocated stock ${orderItem.productName} tidak valid`,
-                    });
-                }
-            }
-            orderItem.allocatedQuantity = requestItem.quantity;
-        }
-        await order.save({
-            session,
-        });
-        await session.commitTransaction();
-        await order.populate({
-            path: 'items.product',
-            select: '_id name version body',
-        });
-        return res.json({
-            success: true,
-            message: 'Stock berhasil dialokasikan',
-            data: order,
-        });
-    }
-    catch (error) {
-        if (session.inTransaction()) {
-            await session.abortTransaction();
-        }
-        console.error('Customer order allocation error:', error);
-        return res.status(500).json({
-            success: false,
-            message: error instanceof Error ? error.message : 'Gagal melakukan allocation',
-        });
-    }
-    finally {
-        await session.endSession();
-    }
-});
-/**
  * POST /api/customer-orders/:id/fulfill
+ *
+ * quantity pada request adalah TOTAL fulfillment yang diinginkan,
+ * bukan delta. Contoh: fulfilled 8 -> quantity 5 akan mengembalikan 3 unit
+ * ke finished goods inventory.
  */
 router.post('/:id/fulfill', async (req, res) => {
     const session = await mongoose.startSession();
@@ -793,39 +825,34 @@ router.post('/:id/fulfill', async (req, res) => {
         const order = await CustomerOrderModel.findById(id).session(session);
         if (!order) {
             await session.abortTransaction();
-            return res.status(404).json({
-                success: false,
-                message: 'Customer order tidak ditemukan',
-            });
+            return res
+                .status(404)
+                .json({ success: false, message: 'Customer order tidak ditemukan' });
         }
         if (order.status === 'cancelled') {
             await session.abortTransaction();
             return res.status(400).json({
                 success: false,
-                message: 'Customer order yang sudah cancelled tidak dapat dipenuhi',
+                message: 'Customer order cancelled tidak dapat diubah fulfillment-nya',
             });
         }
-        if (order.status === 'fulfilled') {
+        if (['delivered', 'completed'].includes(order.status)) {
             await session.abortTransaction();
             return res.status(400).json({
                 success: false,
-                message: 'Customer order sudah fully fulfilled',
+                message: 'Order yang sudah delivered/completed tidak dapat diubah fulfillment-nya',
             });
         }
-        const itemIds = parsed.data.items.map((item) => item.itemId);
-        if (new Set(itemIds).size !== itemIds.length) {
+        const requestedIds = parsed.data.items.map((item) => item.itemId);
+        if (new Set(requestedIds).size !== requestedIds.length) {
             await session.abortTransaction();
             return res.status(400).json({
                 success: false,
                 message: 'Item yang sama tidak boleh dikirim lebih dari satu kali',
             });
         }
-        const fulfillmentItems = [];
-        /*
-         * ==========================================
-         * VALIDATE FULFILLMENT REQUEST
-         * ==========================================
-         */
+        const updates = [];
+        // Validate seluruh item sebelum mengubah stok apa pun.
         for (const requestItem of parsed.data.items) {
             const orderItem = order.items.find((item) => item._id.toString() === requestItem.itemId);
             if (!orderItem) {
@@ -835,235 +862,89 @@ router.post('/:id/fulfill', async (req, res) => {
                     message: `Order item tidak ditemukan: ${requestItem.itemId}`,
                 });
             }
-            const fulfilledQuantity = orderItem.fulfilledQuantity ?? 0;
-            const allocatedQuantity = orderItem.allocatedQuantity ?? 0;
-            const remainingQuantity = orderItem.quantity - fulfilledQuantity;
-            /*
-             * Item sudah selesai.
-             */
-            if (remainingQuantity <= 0) {
+            if (requestItem.quantity > orderItem.quantity) {
                 await session.abortTransaction();
                 return res.status(400).json({
                     success: false,
-                    message: `Item ${orderItem.productName} sudah fully fulfilled`,
+                    message: `Fulfillment ${orderItem.productName} tidak boleh melebihi jumlah order (${orderItem.quantity})`,
                 });
             }
-            /*
-             * Request tidak boleh melebihi
-             * remaining quantity.
-             */
-            if (requestItem.quantity > remainingQuantity) {
-                await session.abortTransaction();
-                return res.status(400).json({
-                    success: false,
-                    message: `Fulfill quantity untuk ${orderItem.productName} ` +
-                        `melebihi remaining quantity (${remainingQuantity})`,
-                });
-            }
-            /*
-             * Request tidak boleh melebihi
-             * allocated quantity pada order item.
-             */
-            if (requestItem.quantity > allocatedQuantity) {
-                await session.abortTransaction();
-                return res.status(400).json({
-                    success: false,
-                    message: `Fulfill quantity untuk ${orderItem.productName} ` +
-                        `melebihi allocated quantity (${allocatedQuantity})`,
-                });
-            }
-            /*
-             * Ambil finished goods inventory.
-             */
-            const inventory = await FinishedGoodsInventoryModel.findOne({
-                product: orderItem.product,
-            }).session(session);
-            if (!inventory) {
-                await session.abortTransaction();
-                return res.status(400).json({
-                    success: false,
-                    message: `Inventory untuk ${orderItem.productName} tidak ditemukan`,
-                });
-            }
-            const physicalQuantity = inventory.quantity ?? 0;
-            const inventoryAllocatedQuantity = inventory.allocatedQuantity ?? 0;
-            /*
-             * Physical stock harus cukup.
-             */
-            if (requestItem.quantity > physicalQuantity) {
-                await session.abortTransaction();
-                return res.status(400).json({
-                    success: false,
-                    message: `Stok fisik ${orderItem.productName} tidak cukup. ` +
-                        `Tersedia: ${physicalQuantity}`,
-                });
-            }
-            /*
-             * Allocated stock harus cukup.
-             */
-            if (requestItem.quantity > inventoryAllocatedQuantity) {
-                await session.abortTransaction();
-                return res.status(400).json({
-                    success: false,
-                    message: `Allocated stock untuk ${orderItem.productName} tidak cukup. ` +
-                        `Tersedia: ${inventoryAllocatedQuantity}`,
-                });
-            }
-            fulfillmentItems.push({
-                orderItem,
-                quantity: requestItem.quantity,
-            });
-        }
-        /*
-         * ==========================================
-         * EXECUTE FULFILLMENT
-         * ==========================================
-         */
-        for (const fulfillmentItem of fulfillmentItems) {
-            const { orderItem, quantity } = fulfillmentItem;
-            /*
-             * Kurangi physical stock
-             * dan allocated stock.
-             */
-            const inventory = await FinishedGoodsInventoryModel.findOneAndUpdate({
-                product: orderItem.product,
-                quantity: {
-                    $gte: quantity,
-                },
-                allocatedQuantity: {
-                    $gte: quantity,
-                },
-            }, {
-                $inc: {
-                    quantity: -quantity,
-                    allocatedQuantity: -quantity,
-                },
-            }, {
-                new: true,
-                session,
-            });
-            if (!inventory) {
-                throw new Error(`Stock atau allocated stock ${orderItem.productName} tidak cukup`);
-            }
-            /*
-             * Stock movement OUT.
-             */
-            await StockMovementModel.create([
-                {
+            const currentQuantity = orderItem.fulfilledQuantity ?? 0;
+            const delta = requestItem.quantity - currentQuantity;
+            if (delta > 0) {
+                const inventory = await FinishedGoodsInventoryModel.findOne({
                     product: orderItem.product,
-                    type: 'OUT',
-                    quantity,
-                    referenceType: 'customer_order',
-                    referenceId: order._id,
-                    referenceItemId: orderItem._id,
-                },
-            ], {
-                session,
-            });
-            /*
-             * Update fulfilled quantity.
-             */
-            orderItem.fulfilledQuantity =
-                (orderItem.fulfilledQuantity ?? 0) + quantity;
-            /*
-             * Setelah fulfillment,
-             * allocated quantity berkurang.
-             */
-            orderItem.allocatedQuantity =
-                (orderItem.allocatedQuantity ?? 0) - quantity;
+                }).session(session);
+                const availableStock = inventory?.quantity ?? 0;
+                if (!inventory || availableStock < delta) {
+                    await session.abortTransaction();
+                    return res.status(400).json({
+                        success: false,
+                        message: `Stok tersedia untuk ${orderItem.productName} tidak cukup. Dibutuhkan tambahan ${delta}, tersedia ${availableStock}.`,
+                    });
+                }
+            }
+            updates.push({ orderItem, targetQuantity: requestItem.quantity, delta });
         }
-        /*
-         * ==========================================
-         * CALCULATE ORDER STATUS
-         * ==========================================
-         */
-        const fulfillmentStatus = order.items.map((item) => ({
-            itemId: item._id.toString(),
-            productName: item.productName,
-            quantity: item.quantity,
-            fulfilledQuantity: item.fulfilledQuantity ?? 0,
-            allocatedQuantity: item.allocatedQuantity ?? 0,
-            isFulfilled: (item.fulfilledQuantity ?? 0) >= item.quantity,
-        }));
+        // Terapkan selisih. Kenaikan mengeluarkan stok; penurunan mengembalikan stok.
+        for (const update of updates) {
+            const { orderItem, targetQuantity, delta } = update;
+            if (delta > 0) {
+                const inventory = await FinishedGoodsInventoryModel.findOneAndUpdate({ product: orderItem.product, quantity: { $gte: delta } }, { $inc: { quantity: -delta } }, { new: true, session });
+                if (!inventory) {
+                    throw new Error(`Stok ${orderItem.productName} berubah atau tidak cukup. Refresh data lalu coba lagi.`);
+                }
+                await StockMovementModel.create([
+                    {
+                        product: orderItem.product,
+                        type: 'OUT',
+                        quantity: delta,
+                        referenceType: 'customer_order',
+                        referenceId: order._id,
+                        referenceItemId: orderItem._id,
+                    },
+                ], { session });
+            }
+            else if (delta < 0) {
+                const restoreQuantity = Math.abs(delta);
+                await FinishedGoodsInventoryModel.findOneAndUpdate({ product: orderItem.product }, { $inc: { quantity: restoreQuantity } }, { new: true, upsert: true, session, setDefaultsOnInsert: true });
+                await StockMovementModel.create([
+                    {
+                        product: orderItem.product,
+                        type: 'IN',
+                        quantity: restoreQuantity,
+                        referenceType: 'customer_order',
+                        referenceId: order._id,
+                        referenceItemId: orderItem._id,
+                    },
+                ], { session });
+            }
+            orderItem.fulfilledQuantity = targetQuantity;
+        }
         const allFulfilled = order.items.length > 0 &&
             order.items.every((item) => (item.fulfilledQuantity ?? 0) >= item.quantity);
-        console.log('\n========================================');
-        console.log('CUSTOMER ORDER FULFILLMENT STATUS');
-        console.log('========================================');
-        console.log(JSON.stringify({
-            orderId: order._id.toString(),
-            orderNumber: order.orderNumber,
-            previousStatus: order.status,
-            items: fulfillmentStatus,
-            allFulfilled,
-        }, null, 2));
-        /*
-         * Hanya ada 2 status aktif:
-         *
-         * pending
-         * fulfilled
-         *
-         * Tidak menggunakan partial.
-         */
-        if (allFulfilled) {
-            order.status = 'fulfilled';
-        }
-        else {
-            order.status = 'pending';
-        }
-        /*
-         * ==========================================
-         * SAVE ORDER
-         * ==========================================
-         */
-        await order.save({
-            session,
-        });
-        console.log('\nCUSTOMER ORDER SAVED');
-        console.log(JSON.stringify({
-            orderId: order._id.toString(),
-            orderNumber: order.orderNumber,
-            status: order.status,
-            items: order.items.map((item) => ({
-                itemId: item._id.toString(),
-                productName: item.productName,
-                quantity: item.quantity,
-                fulfilledQuantity: item.fulfilledQuantity ?? 0,
-                allocatedQuantity: item.allocatedQuantity ?? 0,
-            })),
-        }, null, 2));
-        /*
-         * ==========================================
-         * COMMIT TRANSACTION
-         * ==========================================
-         */
+        order.status = allFulfilled ? 'fulfilled' : 'pending';
+        await order.save({ session });
         await session.commitTransaction();
-        /*
-         * Populate setelah transaction selesai.
-         */
         await order.populate({
             path: 'items.product',
             select: '_id name version body',
         });
-        /*
-         * ==========================================
-         * RESPONSE
-         * ==========================================
-         */
         return res.json({
             success: true,
-            message: 'Customer order berhasil di-fulfill',
+            message: 'Fulfillment berhasil diperbarui dan stok disesuaikan.',
             data: order,
         });
     }
     catch (error) {
-        if (session.inTransaction()) {
+        if (session.inTransaction())
             await session.abortTransaction();
-        }
-        console.error('Customer order fulfillment error:', error);
+        console.error('Customer order fulfillment update error:', error);
         return res.status(500).json({
             success: false,
-            message: error instanceof Error ? error.message : 'Gagal melakukan fulfillment',
+            message: error instanceof Error
+                ? error.message
+                : 'Gagal memperbarui fulfillment',
         });
     }
     finally {
@@ -1122,7 +1003,6 @@ router.get('/:id', async (req, res) => {
  * - subtotal
  * - total
  * - status
- * - allocatedQuantity
  * - fulfilledQuantity
  */
 router.post('/', async (req, res) => {
@@ -1206,7 +1086,6 @@ router.post('/', async (req, res) => {
                 productOptionName: product.version || product.body || product.name,
                 quantity: item.quantity,
                 fulfilledQuantity: 0,
-                allocatedQuantity: 0,
                 price: item.price,
                 total,
             };
@@ -1354,6 +1233,26 @@ router.put('/:id', async (req, res) => {
             }
         }
         order.orderNumber = data.orderNumber;
+        order.orderBy = data.orderBy ?? order.orderBy;
+        // Jika sudah ada fulfillment, product dan quantity tidak boleh diubah
+        // melalui PUT karena perubahan tersebut harus disertai penyesuaian stok.
+        const hasFulfilledUnits = order.items.some((item) => (item.fulfilledQuantity ?? 0) > 0);
+        if (hasFulfilledUnits) {
+            const currentItems = order.items.map((item) => ({
+                product: item.product.toString(),
+                quantity: item.quantity,
+            }));
+            const incomingItems = data.items.map((item) => ({
+                product: item.product,
+                quantity: item.quantity,
+            }));
+            if (JSON.stringify(currentItems) !== JSON.stringify(incomingItems)) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Product dan quantity tidak dapat diubah karena order sudah memiliki fulfillment. Ubah field lainnya saja.',
+                });
+            }
+        }
         order.buyer = {
             firstName: data.buyer.firstName ?? '',
             lastName: data.buyer.lastName ?? '',
@@ -1387,7 +1286,6 @@ router.put('/:id', async (req, res) => {
             productOptionName: item.productOptionName,
             quantity: item.quantity,
             fulfilledQuantity: item.fulfilledQuantity ?? 0,
-            allocatedQuantity: 0,
             price: item.price,
             total: item.total,
         })));

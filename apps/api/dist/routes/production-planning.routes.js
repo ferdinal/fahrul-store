@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import mongoose, { Types } from 'mongoose';
 import { z } from 'zod';
-import { ProductionOrderModel, User } from '@fahrul-store/database';
+import { ProductionLotModel, ProductionOrderModel, User, } from '@fahrul-store/database';
 import { authenticate, } from '../middlewares/auth.middleware.js';
 const router = Router();
 const assignmentSchema = z
@@ -9,67 +9,33 @@ const assignmentSchema = z
     stepId: z.string().refine(Types.ObjectId.isValid, {
         message: 'Step ID tidak valid.',
     }),
-    operatorIds: z
-        .array(z.string().refine(Types.ObjectId.isValid, {
-        message: 'Operator ID tidak valid.',
-    }))
-        .min(1, 'Pilih minimal satu Operator.')
-        .max(50),
-    unitRanges: z
+    assignments: z
         .array(z
         .object({
-        start: z.number().int().min(1),
-        end: z.number().int().min(1),
+        operatorId: z.string().refine(Types.ObjectId.isValid, {
+            message: 'Operator ID tidak valid.',
+        }),
+        quantity: z.number().int().positive().safe(),
     })
         .strict())
-        .min(1, 'Rentang unit wajib diisi.')
-        .refine((ranges) => {
-        const sorted = [...ranges].sort((a, b) => a.start - b.start || a.end - b.end);
-        for (let i = 0; i < sorted.length; i += 1) {
-            const current = sorted[i];
-            const previous = sorted[i - 1];
-            if (!current || current.end < current.start) {
-                return false;
-            }
-            if (previous && current.start <= previous.end) {
-                return false;
-            }
-        }
-        return true;
-    }, {
-        message: 'Rentang harus valid dan tidak boleh saling tumpang tindih.',
+        .min(1, 'Pilih minimal satu Operator penerima lot.')
+        .max(50)
+        .refine((items) => new Set(items.map((item) => item.operatorId)).size === items.length, {
+        message: 'Operator yang sama tidak boleh dimasukkan lebih dari satu kali.',
     }),
 })
     .strict();
 function hasPlanningAccess(req) {
     return req.user?.role === 'admin' || req.user?.role === 'admin-produksi';
 }
-function mergeRanges(ranges) {
-    const sorted = ranges
-        .filter((range) => Number.isInteger(range.start) &&
-        Number.isInteger(range.end) &&
-        range.start >= 1 &&
-        range.end >= range.start)
-        .map((range) => ({ ...range }))
-        .sort((a, b) => a.start - b.start || a.end - b.end);
-    const merged = [];
-    for (const range of sorted) {
-        const previous = merged[merged.length - 1];
-        if (!previous || range.start > previous.end + 1) {
-            merged.push(range);
-        }
-        else {
-            previous.end = Math.max(previous.end, range.end);
-        }
-    }
-    return merged;
-}
-function rangesOverlap(first, second) {
-    return first.some((a) => second.some((b) => a.start <= b.end && b.start <= a.end));
-}
-function rangesAreInside(candidate, allowed) {
-    const mergedAllowed = mergeRanges(allowed);
-    return candidate.every((range) => mergedAllowed.some((allowedRange) => range.start >= allowedRange.start && range.end <= allowedRange.end));
+function getAssignedQuantity(assignments = []) {
+    const linkedQuantity = assignments
+        .filter((assignment) => assignment.lotId)
+        .reduce((total, assignment) => total + Math.max(0, Number(assignment.quantity ?? 0)), 0);
+    const legacyQuantity = assignments
+        .filter((assignment) => !assignment.lotId)
+        .reduce((maximum, assignment) => Math.max(maximum, Math.max(0, Number(assignment.quantity ?? 0))), 0);
+    return linkedQuantity + legacyQuantity;
 }
 router.use(authenticate);
 router.use((req, res, next) => {
@@ -89,10 +55,7 @@ router.get('/operators', async (_req, res) => {
             .select('_id username email role')
             .sort({ username: 1 })
             .lean();
-        res.json({
-            success: true,
-            data: operators,
-        });
+        res.json({ success: true, data: operators });
     }
     catch (error) {
         console.error('Failed to fetch operators:', error);
@@ -103,6 +66,7 @@ router.get('/operators', async (_req, res) => {
     }
 });
 // GET /api/production-planning/unassigned-orders
+// Menampilkan sisa kuantitas untuk assignment proses pertama.
 router.get('/unassigned-orders', async (_req, res) => {
     try {
         const orders = await ProductionOrderModel.find({
@@ -114,29 +78,14 @@ router.get('/unassigned-orders', async (_req, res) => {
         const data = orders.flatMap((order) => {
             const steps = Array.isArray(order.steps) ? order.steps : [];
             const initialStep = steps.find((step) => !step.dependsOn || step.dependsOn.length === 0);
-            if (!initialStep) {
+            if (!initialStep)
                 return [];
-            }
-            const assignments = initialStep.assignments ?? [];
-            const assignedRanges = mergeRanges(assignments.flatMap((assignment) => assignment.unitRanges ?? []));
-            const remainingRanges = [];
-            let nextStart = 1;
-            for (const range of assignedRanges) {
-                if (nextStart < range.start) {
-                    remainingRanges.push({
-                        start: nextStart,
-                        end: range.start - 1,
-                    });
-                }
-                nextStart = Math.max(nextStart, range.end + 1);
-            }
-            if (nextStart <= order.quantity) {
-                remainingRanges.push({
-                    start: nextStart,
-                    end: order.quantity,
-                });
-            }
-            if (remainingRanges.length === 0 ||
+            const assignments = Array.isArray(initialStep.assignments)
+                ? initialStep.assignments
+                : [];
+            const assignedQuantity = getAssignedQuantity(assignments);
+            const remainingQuantity = Math.max(0, Number(order.quantity ?? 0) - assignedQuantity);
+            if (remainingQuantity < 1 ||
                 initialStep.ownerOperator ||
                 !['planned', 'partially_completed'].includes(initialStep.status)) {
                 return [];
@@ -145,11 +94,19 @@ router.get('/unassigned-orders', async (_req, res) => {
                 {
                     _id: String(order._id),
                     orderNumber: order.orderNumber,
-                    quantity: order.quantity,
+                    quantity: Number(order.quantity ?? 0),
+                    assignedQuantity,
+                    remainingQuantity,
                     status: order.status,
                     product: order.product,
                     batch: order.batch,
-                    remainingRanges,
+                    assignments: assignments.map((assignment) => ({
+                        assignedOperator: assignment.assignedOperator
+                            ? String(assignment.assignedOperator)
+                            : null,
+                        quantity: Number(assignment.quantity ?? 0),
+                        assignedAt: assignment.assignedAt ?? null,
+                    })),
                     step: {
                         _id: String(initialStep._id),
                         process: initialStep.process,
@@ -160,10 +117,7 @@ router.get('/unassigned-orders', async (_req, res) => {
                 },
             ];
         });
-        res.json({
-            success: true,
-            data,
-        });
+        res.json({ success: true, data });
     }
     catch (error) {
         console.error('Failed to fetch unassigned orders:', error);
@@ -174,6 +128,7 @@ router.get('/unassigned-orders', async (_req, res) => {
     }
 });
 // POST /api/production-planning/orders/:orderId/assignments
+// Body: { stepId, assignments: [{ operatorId, quantity }] }
 router.post('/orders/:orderId/assignments', async (req, res) => {
     try {
         const orderId = String(req.params.orderId ?? '');
@@ -193,8 +148,9 @@ router.post('/orders/:orderId/assignments', async (req, res) => {
             });
             return;
         }
-        const { stepId, unitRanges } = parsed.data;
-        const operatorIds = [...new Set(parsed.data.operatorIds)];
+        const { stepId, assignments: requestedAssignments } = parsed.data;
+        const operatorIds = requestedAssignments.map((assignment) => assignment.operatorId);
+        const teamQuantity = requestedAssignments.reduce((total, assignment) => total + assignment.quantity, 0);
         const authReq = req;
         const assignedBy = authReq.user?.userId;
         if (!assignedBy || !Types.ObjectId.isValid(assignedBy)) {
@@ -205,12 +161,10 @@ router.post('/orders/:orderId/assignments', async (req, res) => {
             return;
         }
         const operators = await User.find({
-            _id: {
-                $in: operatorIds.map((id) => new Types.ObjectId(id)),
-            },
+            _id: { $in: operatorIds.map((id) => new Types.ObjectId(id)) },
             role: 'operator',
         })
-            .select('_id')
+            .select('_id username email')
             .lean();
         if (operators.length !== operatorIds.length) {
             res.status(400).json({
@@ -221,18 +175,16 @@ router.post('/orders/:orderId/assignments', async (req, res) => {
         }
         const order = await ProductionOrderModel.findById(orderId);
         if (!order) {
-            res.status(404).json({
-                success: false,
-                message: 'Production Order tidak ditemukan.',
-            });
+            res
+                .status(404)
+                .json({ success: false, message: 'Production Order tidak ditemukan.' });
             return;
         }
         const step = order.steps.find((item) => String(item._id) === stepId);
         if (!step) {
-            res.status(404).json({
-                success: false,
-                message: 'Production step tidak ditemukan.',
-            });
+            res
+                .status(404)
+                .json({ success: false, message: 'Production step tidak ditemukan.' });
             return;
         }
         const stepData = step;
@@ -240,7 +192,7 @@ router.post('/orders/:orderId/assignments', async (req, res) => {
         if (!isInitialStep) {
             res.status(400).json({
                 success: false,
-                message: 'Assignment awal hanya boleh diberikan untuk proses pertama.',
+                message: 'Assignment awal hanya boleh diberikan untuk proses pertama. Proses berikutnya menerima transfer dari Operator.',
             });
             return;
         }
@@ -258,56 +210,97 @@ router.post('/orders/:orderId/assignments', async (req, res) => {
             });
             return;
         }
-        for (const range of unitRanges) {
-            if (range.end < range.start) {
-                res.status(400).json({
-                    success: false,
-                    message: 'Akhir rentang harus >= awal rentang.',
-                });
-                return;
-            }
-            if (range.end > order.quantity) {
-                res.status(400).json({
-                    success: false,
-                    message: `Rentang unit maksimal adalah ${order.quantity}.`,
-                });
-                return;
-            }
-        }
         const existingAssignments = stepData.assignments ?? [];
-        const existingRanges = existingAssignments.flatMap((assignment) => assignment.unitRanges ?? []);
-        if (rangesOverlap(unitRanges, existingRanges)) {
+        const assignedQuantity = getAssignedQuantity(existingAssignments);
+        const remainingQuantity = Math.max(0, Number(order.quantity ?? 0) - assignedQuantity);
+        if (teamQuantity !== remainingQuantity) {
             res.status(409).json({
                 success: false,
-                message: 'Sebagian unit sudah ditugaskan. Pilih rentang unit yang masih tersedia.',
+                message: `Jumlah alokasi Operator harus sama dengan seluruh kuantitas tersisa (${remainingQuantity} unit).`,
+                data: { assignedQuantity, remainingQuantity, teamQuantity },
             });
             return;
         }
-        const normalizedRanges = mergeRanges(unitRanges);
-        if (!rangesAreInside(normalizedRanges, [{ start: 1, end: order.quantity }])) {
-            res.status(400).json({
+        const session = await mongoose.startSession();
+        try {
+            await session.withTransaction(async () => {
+                const currentOrder = await ProductionOrderModel.findById(orderId).session(session);
+                if (!currentOrder)
+                    throw Object.assign(new Error('Production Order tidak ditemukan.'), {
+                        status: 404,
+                    });
+                const currentStep = currentOrder.steps.find((item) => String(item._id) === stepId);
+                if (!currentStep)
+                    throw Object.assign(new Error('Production step tidak ditemukan.'), {
+                        status: 404,
+                    });
+                if (currentStep.ownerOperator)
+                    throw Object.assign(new Error('Proses sudah diklaim Operator.'), { status: 409 });
+                const rootLot = await ProductionLotModel.findOne({
+                    productionOrder: currentOrder._id,
+                    sourceStepId: null,
+                    sourceResult: null,
+                    assignedOperator: null,
+                    status: 'active',
+                    availableQuantity: { $gte: teamQuantity },
+                }).session(session);
+                if (!rootLot)
+                    throw Object.assign(new Error('Lot awal tidak memiliki jumlah tersedia yang cukup untuk dialokasikan.'), { status: 409 });
+                const decremented = await ProductionLotModel.updateOne({
+                    _id: rootLot._id,
+                    availableQuantity: { $gte: teamQuantity },
+                }, { $inc: { availableQuantity: -teamQuantity } }, { session });
+                if (decremented.modifiedCount !== 1)
+                    throw Object.assign(new Error('Jumlah lot awal berubah. Muat ulang lalu coba lagi.'), { status: 409 });
+                const now = new Date();
+                for (const assignment of requestedAssignments) {
+                    const lot = new ProductionLotModel({
+                        productionOrder: currentOrder._id,
+                        product: currentOrder.product,
+                        lotCode: `${currentOrder.orderNumber}-A-${assignment.operatorId}-${new Types.ObjectId().toString().slice(-6)}`,
+                        parentLot: rootLot._id,
+                        sourceStepId: null,
+                        sourceResult: null,
+                        assignedOperator: new Types.ObjectId(assignment.operatorId),
+                        quantity: assignment.quantity,
+                        availableQuantity: assignment.quantity,
+                        status: 'active',
+                        notes: '',
+                    });
+                    await lot.save({ session });
+                    currentStep.assignments.push({
+                        assignedBy: new Types.ObjectId(assignedBy),
+                        assignedOperator: new Types.ObjectId(assignment.operatorId),
+                        lotId: lot._id,
+                        quantity: assignment.quantity,
+                        assignedAt: now,
+                    });
+                }
+                await currentOrder.save({ session });
+            });
+        }
+        catch (error) {
+            const err = error;
+            return res.status(err.status ?? 500).json({
                 success: false,
-                message: 'Rentang unit tidak valid.',
+                message: err.message || 'Gagal melakukan assignment.',
             });
-            return;
         }
-        // Assignment disimpan pada step.assignments,
-        // sesuai schema dan workflow Operator.
-        stepData.assignments.push({
-            assignedBy: new Types.ObjectId(assignedBy),
-            assignedOperators: operatorIds.map((id) => new Types.ObjectId(id)),
-            unitRanges: normalizedRanges,
-            assignedAt: new Date(),
-        });
-        await order.save();
+        finally {
+            await session.endSession();
+        }
         res.status(201).json({
             success: true,
-            message: 'Assignment berhasil dibuat.',
+            message: 'Lot berhasil dialokasikan kepada Operator.',
             data: {
                 orderId: String(order._id),
                 stepId: String(step._id),
-                operatorIds,
-                unitRanges: normalizedRanges,
+                assignments: requestedAssignments.map((assignment) => ({
+                    operatorId: assignment.operatorId,
+                    quantity: assignment.quantity,
+                })),
+                assignedQuantity: assignedQuantity + teamQuantity,
+                remainingQuantity: remainingQuantity - teamQuantity,
             },
         });
     }

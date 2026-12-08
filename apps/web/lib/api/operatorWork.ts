@@ -36,6 +36,7 @@ export type OperatorStep = {
     assignedOperator?: string;
     lotId?: string | null;
     completedAt?: string | null;
+    claimedAt?: string | null;
     quantity?: number;
     sourceTransfer?: string;
     assignedAt?: string;
@@ -57,6 +58,11 @@ export type OperatorWorkItem = {
   order: OperatorOrder;
   step: OperatorStep;
   inputLots: ProductionLot[];
+  remainingOperatorLots?: Array<{
+    lotCode?: string;
+    quantity: number;
+    operatorName: string;
+  }>;
   assignedQuantity?: number;
   outputLots?: ProductionLot[];
   outputLotsTransferred?: boolean;
@@ -72,6 +78,7 @@ export type IncomingTransfer = {
   transfer: {
     _id: string;
     quantity: number;
+    availableQuantity?: number;
     sourceStepId: string;
     assignedOperator?: string;
     transferredAt?: string;
@@ -82,6 +89,10 @@ export type IncomingTransfer = {
   order: OperatorOrder;
   sourceStep: OperatorStep | null;
   eligibleSteps: OperatorStep[];
+  claimedSteps?: Array<{
+    step: OperatorStep;
+    claimedBy: string;
+  }>;
 };
 
 export type OperatorTransferHistory = {
@@ -99,6 +110,28 @@ export type OperatorTransferHistory = {
     targetProcess: string | null;
     currentOperatorName: string;
     lastStatus: string;
+  }>;
+  processLots: Array<{
+    id: string;
+    lotName: string;
+    quantity: number;
+    availableQuantity: number;
+    currentOperatorName: string;
+    currentProcess: string;
+    status: string;
+  }>;
+  remainingInputLots: Array<{
+    id: string;
+    lotName: string;
+    availableQuantity: number;
+  }>;
+  productionResults: Array<{
+    id: string;
+    operatorName: string;
+    inspectedQuantity: number;
+    goodQuantity: number;
+    scrapQuantity: number;
+    recordedAt?: string;
   }>;
 };
 
@@ -165,13 +198,14 @@ export async function getOperatorTransferHistory(
 export async function startOperatorWork(
   orderId: string,
   stepId: string,
+  lotId?: string,
 ): Promise<void> {
   await apiFetch<ApiResponse<unknown>>(
     `/api/operator-work/orders/${orderId}/steps/${stepId}/start`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
+      body: JSON.stringify({ ...(lotId ? { lotId } : {}) }),
     },
   );
 }
@@ -180,8 +214,16 @@ export async function recordProductionResult(
   orderId: string,
   stepId: string,
   input: RecordProductionInput,
-): Promise<void> {
-  await apiFetch<ApiResponse<unknown>>(
+): Promise<
+  ApiResponse<{
+    productionOrder?: { status?: string; finalGoodQuantity?: number };
+  }>
+> {
+  return apiFetch<
+    ApiResponse<{
+      productionOrder?: { status?: string; finalGoodQuantity?: number };
+    }>
+  >(
     `/api/production-orders/${orderId}/steps/${stepId}/results`,
     {
       method: 'POST',
@@ -237,13 +279,18 @@ export async function completeProductionOrder(
 export async function completeProductionStep(
   orderId: string,
   stepId: string,
-): Promise<void> {
-  await apiFetch<ApiResponse<unknown>>(
+  lotId?: string,
+): Promise<
+  ApiResponse<{ orderStatus?: string; finalGoodQuantity?: number }>
+> {
+  return apiFetch<
+    ApiResponse<{ orderStatus?: string; finalGoodQuantity?: number }>
+  >(
     `/api/production-orders/${orderId}/steps/${stepId}/complete-step`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
+      body: JSON.stringify(lotId ? { lotId } : {}),
     },
   );
 }

@@ -1,7 +1,7 @@
 import { Router, } from 'express';
 import mongoose, {} from 'mongoose';
 import { z } from 'zod';
-import { ProductModel, ProductionBatchModel, ProductionOrderModel, } from '@fahrul-store/database';
+import { ProductModel, ProductionBatchModel, ProductionLotModel, ProductionOrderModel, } from '@fahrul-store/database';
 import { buildProductionSteps, WorkflowValidationError, } from '../utils/build-production-steps.js';
 import { authenticate, requireAdmin, } from '../middlewares/auth.middleware.js';
 const router = Router();
@@ -14,6 +14,9 @@ const productionBatchSchema = z.object({
     notes: z.string().trim().optional(),
 });
 const productionBatchFromRequirementsSchema = z.object({
+    // Hanya dipakai tombol Kerjakan di Admin Produksi.
+    // Endpoint pembuatan order biasa tetap membuat order berstatus planned.
+    startFirstStep: z.boolean().optional().default(false),
     plannedStartDate: z.string().optional().nullable(),
     plannedEndDate: z.string().optional().nullable(),
     notes: z.string().trim().optional(),
@@ -176,7 +179,16 @@ router.post('/from-requirements', requireProductionPlanningAccess, async (req, r
                 'Data production batch tidak valid.',
         });
     }
-    const { plannedStartDate, plannedEndDate, notes, items } = result.data;
+    const { plannedStartDate, plannedEndDate, notes, items, startFirstStep } = result.data;
+    const authReq = req;
+    const startedBy = authReq.user?.userId;
+    if (startFirstStep &&
+        (!startedBy || !mongoose.isValidObjectId(startedBy))) {
+        return res.status(401).json({
+            success: false,
+            message: 'Akun Admin Produksi tidak valid untuk memulai proses.',
+        });
+    }
     // Validasi ID produk sebelum memulai transaction.
     for (const item of items) {
         if (!mongoose.isValidObjectId(item.product)) {
@@ -254,6 +266,23 @@ router.post('/from-requirements', requireProductionPlanningAccess, async (req, r
                  * dependensi melingkar, dan inisialisasi hasil step.
                  */
                 const steps = buildProductionSteps(productData.workflow ?? []);
+                let orderStatus = 'planned';
+                // Admin Produksi juga menjadi operator untuk proses pertama.
+                // Proses berikutnya tetap planned dan belum dimiliki siapa pun.
+                if (startFirstStep) {
+                    const firstStep = [...steps].sort((a, b) => Number(a.sequence ?? 0) - Number(b.sequence ?? 0))[0];
+                    if (!firstStep) {
+                        throw new Error(`Product ${productData.name} belum memiliki workflow produksi.`);
+                    }
+                    const now = new Date();
+                    Object.assign(firstStep, {
+                        status: 'in_progress',
+                        ownerOperator: new mongoose.Types.ObjectId(startedBy),
+                        claimedAt: now,
+                        startedAt: now,
+                    });
+                    orderStatus = 'in_progress';
+                }
                 /**
                  * 3. Generate Production Order number.
                  */
@@ -267,7 +296,8 @@ router.post('/from-requirements', requireProductionPlanningAccess, async (req, r
                         batch: batch._id,
                         product: productData._id,
                         quantity: item.quantity,
-                        status: 'planned',
+                        status: orderStatus,
+                        ...(startFirstStep ? { startedAt: new Date() } : {}),
                         // Hasil akhir belum dihitung.
                         finalGoodQuantity: 0,
                         shortfallQuantity: 0,
@@ -279,6 +309,24 @@ router.post('/from-requirements', requireProductionPlanningAccess, async (req, r
                 if (!order) {
                     throw new Error(`Production Order untuk ${productData.name} gagal dibuat.`);
                 }
+                /**
+                 * 5. Buat root lot untuk input awal operator.
+                 * Root lot dibuat dalam transaksi yang sama dengan order,
+                 * sehingga order tidak akan tersimpan tanpa lot awal.
+                 */
+                const rootLot = new ProductionLotModel({
+                    productionOrder: order._id,
+                    product: productData._id,
+                    lotCode: `${orderNumber}-ROOT`,
+                    parentLot: null,
+                    sourceStepId: null,
+                    sourceResult: null,
+                    quantity: item.quantity,
+                    availableQuantity: item.quantity,
+                    status: 'active',
+                    notes: notes ?? '',
+                });
+                await rootLot.save({ session });
                 createdOrders.push(order);
             }
         });

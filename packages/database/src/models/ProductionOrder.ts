@@ -21,6 +21,10 @@ const productionAssignmentSchema = new Schema(
       type: Date,
       default: null,
     },
+    claimedAt: {
+      type: Date,
+      default: null,
+    },
     quantity: {
       type: Number,
       required: true,
@@ -99,8 +103,9 @@ const productionOrderStepSchema = new Schema(
       required: true,
     },
 
-    // Satu proses hanya boleh dimiliki satu operator.
-    // Kepemilikan dikunci saat operator berhasil melakukan Start.
+    // Operator utama proses untuk ringkasan/kompatibilitas data lama.
+    // Penugasan aktual berjalan per lot melalui `assignments`, sehingga beberapa
+    // operator boleh mengerjakan proses yang sama pada lot berbeda.
     ownerOperator: {
       type: Schema.Types.ObjectId,
       ref: 'User',

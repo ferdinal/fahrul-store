@@ -73,7 +73,20 @@ export interface ParsedBigCartelOrder {
 export declare function normalizeProductName(value: string): string;
 export declare function normalizeProductOptionName(value: string): string;
 export declare function parseBigCartelItems(value: string | undefined): ParsedBigCartelItem[];
+/**
+ * Parse file CSV Big Cartel.
+ */
 export declare function parseBigCartelCsv(csv: string): ParsedBigCartelOrder[];
+/**
+ * Parse file Excel Big Cartel (.xlsx / .xls).
+ * Baris pertama worksheet harus berisi nama kolom Big Cartel.
+ */
+export declare function parseBigCartelExcel(buffer: Buffer): ParsedBigCartelOrder[];
+/**
+ * Parse file berdasarkan ekstensi.
+ * Mendukung CSV, XLSX, dan XLS.
+ */
+export declare function parseBigCartelFile(buffer: Buffer, originalname: string): ParsedBigCartelOrder[];
 export declare function extractProductVersion(value: string): string;
 export declare function extractProductDescription(value: string): string;
 export declare function getMatchingTokens(value: string): string[];

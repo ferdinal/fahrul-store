@@ -21,6 +21,13 @@ const productionTransferSchema = new Schema(
       default: null,
     },
 
+    // Semua proses yang dipilih operator penerima untuk lot transfer ini.
+    // targetStepId tetap dipakai sebagai referensi utama untuk data lama.
+    targetStepIds: {
+      type: [Schema.Types.ObjectId],
+      default: [],
+    },
+
     // Lot sumber yang saldonya dikurangi.
     sourceLot: {
       type: Schema.Types.ObjectId,
@@ -98,6 +105,12 @@ productionTransferSchema.index({
 productionTransferSchema.index({
   productionOrder: 1,
   targetStepId: 1,
+  transferredAt: -1,
+});
+
+productionTransferSchema.index({
+  productionOrder: 1,
+  targetStepIds: 1,
   transferredAt: -1,
 });
 
