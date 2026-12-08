@@ -252,15 +252,31 @@ async function finalizeProductionOrderIfReady(order, session, diagnostics) {
     // saja tidak cukup: operator boleh mengerjakan proses dalam urutan berbeda,
     // sehingga lot hasil proses terminal masih bisa cocok sebagai input menurut
     // urutan default walau proses tersebut sudah tercatat pada leluhurnya.
-    const finalLots = await ProductionLotModel.find({
+    const availableOutputLots = (await ProductionLotModel.find({
         productionOrder: order._id,
         sourceResult: { $ne: null },
         status: 'active',
         availableQuantity: { $gt: 0 },
     })
-        .select('_id parentLot sourceStepId availableQuantity lotCode')
+        .select('_id parentLot sourceStepId sourceResult availableQuantity lotCode')
         .session(session)
-        .lean();
+        .lean());
+    // Hanya lot output di ujung rantai yang menjadi FG. Lot hasil tahap antara
+    // juga bisa masih berstatus active, tetapi sudah punya child lot untuk tahap
+    // berikutnya; menjumlahkan semuanya akan menghitung unit yang sama berulang.
+    const outputLotIds = availableOutputLots.map((lot) => lot._id);
+    const outputChildren = outputLotIds.length
+        ? (await ProductionLotModel.find({
+            productionOrder: order._id,
+            parentLot: { $in: outputLotIds },
+            sourceResult: { $ne: null },
+        })
+            .select('parentLot')
+            .session(session)
+            .lean())
+        : [];
+    const parentOutputLotIds = new Set(outputChildren.map((lot) => String(lot.parentLot ?? '')));
+    const finalLots = availableOutputLots.filter((lot) => !parentOutputLotIds.has(String(lot._id)));
     if (finalLots.length > 0) {
         const lineageLots = (await ProductionLotModel.find({
             productionOrder: order._id,
@@ -1713,22 +1729,38 @@ router.post('/:id/steps/:stepId/complete-production', async (req, res) => {
             if (pendingLot) {
                 throw httpError(409, `Produksi belum dapat difinalisasi: lot transfer ${String(pendingLot.lotCode ?? '')} masih menunggu dipilih proses.`);
             }
-            const finalLots = await ProductionLotModel.find({
+            const availableOutputLots = (await ProductionLotModel.find({
                 productionOrder: order._id,
                 sourceResult: { $ne: null },
                 status: 'active',
                 availableQuantity: { $gt: 0 },
-            }).session(session);
-            const unprocessedRootLot = await ProductionLotModel.findOne({
+            })
+                .select('_id parentLot sourceResult availableQuantity')
+                .session(session)
+                .lean());
+            const outputLotIds = availableOutputLots.map((lot) => lot._id);
+            const outputChildren = outputLotIds.length
+                ? (await ProductionLotModel.find({
+                    productionOrder: order._id,
+                    parentLot: { $in: outputLotIds },
+                    sourceResult: { $ne: null },
+                })
+                    .select('parentLot')
+                    .session(session)
+                    .lean())
+                : [];
+            const parentOutputLotIds = new Set(outputChildren.map((lot) => String(lot.parentLot ?? '')));
+            const finalLots = availableOutputLots.filter((lot) => !parentOutputLotIds.has(String(lot._id)));
+            const unprocessedLot = await ProductionLotModel.findOne({
                 productionOrder: order._id,
-                sourceResult: null,
                 status: 'active',
                 availableQuantity: { $gt: 0 },
+                _id: { $nin: finalLots.map((lot) => lot._id) },
             })
                 .session(session)
                 .lean();
-            if (unprocessedRootLot) {
-                throw httpError(409, `Produksi belum dapat difinalisasi: lot input ${String(unprocessedRootLot.lotCode ?? '')} masih memiliki ${Number(unprocessedRootLot.availableQuantity ?? 0)} unit.`);
+            if (unprocessedLot) {
+                throw httpError(409, `Produksi belum dapat difinalisasi: lot input ${String(unprocessedLot.lotCode ?? '')} masih memiliki ${Number(unprocessedLot.availableQuantity ?? 0)} unit.`);
             }
             const finalGoodQuantity = finalLots.reduce((sum, lot) => sum + Number(lot.availableQuantity ?? 0), 0);
             // Idempotensi inventori ditentukan oleh StockMovement, bukan oleh

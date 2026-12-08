@@ -313,15 +313,35 @@ async function finalizeProductionOrderIfReady(
   // saja tidak cukup: operator boleh mengerjakan proses dalam urutan berbeda,
   // sehingga lot hasil proses terminal masih bisa cocok sebagai input menurut
   // urutan default walau proses tersebut sudah tercatat pada leluhurnya.
-  const finalLots = await ProductionLotModel.find({
+  const availableOutputLots = (await ProductionLotModel.find({
     productionOrder: order._id,
     sourceResult: { $ne: null },
     status: 'active',
     availableQuantity: { $gt: 0 },
   })
-    .select('_id parentLot sourceStepId availableQuantity lotCode')
+    .select('_id parentLot sourceStepId sourceResult availableQuantity lotCode')
     .session(session)
-    .lean() as AnyRecord[];
+    .lean()) as AnyRecord[];
+  // Hanya lot output di ujung rantai yang menjadi FG. Lot hasil tahap antara
+  // juga bisa masih berstatus active, tetapi sudah punya child lot untuk tahap
+  // berikutnya; menjumlahkan semuanya akan menghitung unit yang sama berulang.
+  const outputLotIds = availableOutputLots.map((lot) => lot._id);
+  const outputChildren = outputLotIds.length
+    ? ((await ProductionLotModel.find({
+        productionOrder: order._id,
+        parentLot: { $in: outputLotIds },
+        sourceResult: { $ne: null },
+      })
+        .select('parentLot')
+        .session(session)
+        .lean()) as AnyRecord[])
+    : [];
+  const parentOutputLotIds = new Set(
+    outputChildren.map((lot) => String(lot.parentLot ?? '')),
+  );
+  const finalLots = availableOutputLots.filter(
+    (lot) => !parentOutputLotIds.has(String(lot._id)),
+  );
   if (finalLots.length > 0) {
     const lineageLots = (await ProductionLotModel.find({
       productionOrder: order._id,
@@ -2112,24 +2132,44 @@ router.post(
           );
         }
 
-        const finalLots = await ProductionLotModel.find({
+        const availableOutputLots = (await ProductionLotModel.find({
           productionOrder: order._id,
           sourceResult: { $ne: null },
           status: 'active',
           availableQuantity: { $gt: 0 },
-        }).session(session);
-        const unprocessedRootLot = await ProductionLotModel.findOne({
+        })
+          .select('_id parentLot sourceResult availableQuantity')
+          .session(session)
+          .lean()) as AnyRecord[];
+        const outputLotIds = availableOutputLots.map((lot) => lot._id);
+        const outputChildren = outputLotIds.length
+          ? ((await ProductionLotModel.find({
+              productionOrder: order._id,
+              parentLot: { $in: outputLotIds },
+              sourceResult: { $ne: null },
+            })
+              .select('parentLot')
+              .session(session)
+              .lean()) as AnyRecord[])
+          : [];
+        const parentOutputLotIds = new Set(
+          outputChildren.map((lot) => String(lot.parentLot ?? '')),
+        );
+        const finalLots = availableOutputLots.filter(
+          (lot) => !parentOutputLotIds.has(String(lot._id)),
+        );
+        const unprocessedLot = await ProductionLotModel.findOne({
           productionOrder: order._id,
-          sourceResult: null,
           status: 'active',
           availableQuantity: { $gt: 0 },
+          _id: { $nin: finalLots.map((lot) => lot._id) },
         })
           .session(session)
           .lean();
-        if (unprocessedRootLot) {
+        if (unprocessedLot) {
           throw httpError(
             409,
-            `Produksi belum dapat difinalisasi: lot input ${String((unprocessedRootLot as AnyRecord).lotCode ?? '')} masih memiliki ${Number((unprocessedRootLot as AnyRecord).availableQuantity ?? 0)} unit.`,
+            `Produksi belum dapat difinalisasi: lot input ${String((unprocessedLot as AnyRecord).lotCode ?? '')} masih memiliki ${Number((unprocessedLot as AnyRecord).availableQuantity ?? 0)} unit.`,
           );
         }
         const finalGoodQuantity = finalLots.reduce(
