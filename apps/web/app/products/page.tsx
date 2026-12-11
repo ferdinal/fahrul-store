@@ -360,10 +360,10 @@ export default function ProductsPage() {
       body: body.trim(),
     };
 
-    if (!input.version || !input.body) {
+    if (!input.version) {
       setNotification({
         type: 'error',
-        message: 'Version dan body wajib diisi.',
+        message: 'Version wajib diisi.',
       });
 
       return;
@@ -689,14 +689,13 @@ export default function ProductsPage() {
               {/* Body */}
               <div>
                 <label className="mb-2 block text-sm font-medium text-gray-300">
-                  Body
+                  Body (opsional)
                 </label>
 
                 <input
                   type="text"
                   value={body}
                   onChange={(event) => setBody(event.target.value)}
-                  required
                   placeholder="Contoh: AE86"
                   className="w-full rounded-lg border border-blue-900/50 bg-[#070b1a] px-4 py-3 text-sm text-white outline-none transition placeholder:text-gray-600 focus:border-blue-500"
                 />

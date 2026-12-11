@@ -411,6 +411,24 @@ router.post('/', authenticate, requireAdmin, async (req, res) => {
 
     const { version, body, workflow = [] } = result.data;
 
+    const existingProduct = await ProductModel.findOne({
+      $expr: {
+        $and: [
+          { $eq: [{ $toUpper: { $ifNull: ['$version', ''] } }, version.toUpperCase()] },
+          { $eq: [{ $toUpper: { $ifNull: ['$body', ''] } }, body.toUpperCase()] },
+        ],
+      },
+    })
+      .select('_id')
+      .lean();
+
+    if (existingProduct) {
+      return res.status(409).json({
+        success: false,
+        message: `Product dengan version "${version}" dan body "${body}" sudah ada.`,
+      });
+    }
+
     /**
      * Product name is generated automatically
      */
