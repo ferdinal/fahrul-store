@@ -96,10 +96,7 @@ export default function ProductsPage() {
       return;
     }
 
-    const processSequence = new Map<string, number>([
-      ['EYE', Number.POSITIVE_INFINITY],
-      ['RESIN', Number.POSITIVE_INFINITY],
-    ]);
+    const processSequence = new Map<string, number>();
 
     for (const product of filteredProducts) {
       for (const item of product.workflow ?? []) {

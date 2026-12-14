@@ -12,21 +12,7 @@ export interface ProductImportRow {
   }>;
 }
 
-export function parseProductExcel(buffer: Buffer): ProductImportRow[] {
-  const workbook = XLSX.read(buffer, {
-    type: 'buffer',
-  });
-
-  const firstSheetName = workbook.SheetNames[0];
-  if (!firstSheetName) {
-    throw new Error('Excel tidak memiliki worksheet');
-  }
-
-  const worksheet = workbook.Sheets[firstSheetName];
-  if (!worksheet) {
-    throw new Error('Worksheet pertama tidak ditemukan');
-  }
-
+function parseProductWorksheet(worksheet: XLSX.WorkSheet): ProductImportRow[] {
   const matrix = XLSX.utils.sheet_to_json<unknown[]>(worksheet, {
     header: 1,
     defval: '',
@@ -90,4 +76,62 @@ export function parseProductExcel(buffer: Buffer): ProductImportRow[] {
       workflow,
     };
   });
+}
+
+function productKey(row: Pick<ProductImportRow, 'version' | 'body'>) {
+  return `${row.version.trim().toUpperCase()}::${row.body.trim().toUpperCase()}`;
+}
+
+export function parseProductExcel(buffer: Buffer): ProductImportRow[] {
+  const workbook = XLSX.read(buffer, {
+    type: 'buffer',
+  });
+
+  const productSheetName = workbook.SheetNames.find(
+    (name) => name.trim().toUpperCase() === 'PRODUCTS',
+  ) ?? workbook.SheetNames[0];
+  if (!productSheetName) {
+    throw new Error('Excel tidak memiliki worksheet');
+  }
+
+  const productWorksheet = workbook.Sheets[productSheetName];
+  if (!productWorksheet) {
+    throw new Error('Worksheet produk tidak ditemukan');
+  }
+
+  const productRows = parseProductWorksheet(productWorksheet);
+  const workflowSheetName = workbook.SheetNames.find(
+    (name) => name.trim().toUpperCase() === 'WORKFLOW',
+  );
+  if (!workflowSheetName || workflowSheetName === productSheetName) {
+    return productRows;
+  }
+
+  const workflowWorksheet = workbook.Sheets[workflowSheetName];
+  if (!workflowWorksheet) {
+    return productRows;
+  }
+
+  const workflowRows = parseProductWorksheet(workflowWorksheet);
+  const productRowsByKey = new Map<string, ProductImportRow>();
+  for (const row of productRows) {
+    productRowsByKey.set(productKey(row), row);
+  }
+
+  for (const workflowRow of workflowRows) {
+    const matchingProduct = productRowsByKey.get(productKey(workflowRow));
+    if (matchingProduct) {
+      matchingProduct.workflow = workflowRow.workflow;
+      matchingProduct.processCodes = workflowRow.processCodes;
+      matchingProduct.workflowDefined = workflowRow.workflowDefined;
+      continue;
+    }
+
+    // Workflow sheet juga memuat produk yang tidak tercantum di tab Products.
+    // Tetap import sebagai product agar workflow memiliki product untuk ditautkan.
+    productRows.push(workflowRow);
+    productRowsByKey.set(productKey(workflowRow), workflowRow);
+  }
+
+  return productRows;
 }
