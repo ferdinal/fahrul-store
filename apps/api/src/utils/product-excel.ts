@@ -38,7 +38,14 @@ export function parseProductExcel(buffer: Buffer): ProductImportRow[] {
   );
   const versionIndex = Math.max(headers.indexOf('VERSION'), headers.indexOf('VERSI'));
   const bodyIndex = headers.indexOf('BODY');
-  const ignoredHeaders = new Set(['PRODUCT', 'VERSION', 'VERSI', 'BODY', 'STATUS']);
+  const ignoredHeaders = new Set([
+    'PRODUCT',
+    'NAME',
+    'VERSION',
+    'VERSI',
+    'BODY',
+    'STATUS',
+  ]);
   const processColumns = headers
     .map((code, index) => ({ code, index }))
     .filter(({ code }) => code && !ignoredHeaders.has(code));
