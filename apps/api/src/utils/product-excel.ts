@@ -5,6 +5,7 @@ export interface ProductImportRow {
   body: string;
   rowNumber: number;
   processCodes: string[];
+  workflowDefined: boolean;
   workflow: Array<{
     processCode: string;
     sequence: number;
@@ -17,15 +18,13 @@ export function parseProductExcel(buffer: Buffer): ProductImportRow[] {
   });
 
   const firstSheetName = workbook.SheetNames[0];
-
   if (!firstSheetName) {
     throw new Error('Excel tidak memiliki worksheet');
   }
 
   const worksheet = workbook.Sheets[firstSheetName];
-
   if (!worksheet) {
-    throw new Error('Worksheet tidak ditemukan');
+    throw new Error('Worksheet pertama tidak ditemukan');
   }
 
   const matrix = XLSX.utils.sheet_to_json<unknown[]>(worksheet, {
@@ -87,6 +86,7 @@ export function parseProductExcel(buffer: Buffer): ProductImportRow[] {
       body,
       rowNumber: index + 2,
       processCodes: processColumns.map(({ code }) => code),
+      workflowDefined: workflow.length > 0,
       workflow,
     };
   });

@@ -169,7 +169,6 @@ router.post(
       const processCodesInFile = new Set(
         rows.flatMap((row) => row.processCodes.map((code) => code.trim().toUpperCase())),
       );
-      const hasWorkflowColumns = processCodesInFile.size > 0;
       const processNames: Record<string, string> = {
         PRINT: 'Printing',
         PAINT: 'Painting',
@@ -281,7 +280,7 @@ router.post(
                   name: `${version} ${body}`.trim(),
                   version,
                   body,
-                  ...(hasWorkflowColumns ? { workflow } : {}),
+                  ...(row.workflowDefined ? { workflow } : {}),
                 },
               },
               { runValidators: true },
