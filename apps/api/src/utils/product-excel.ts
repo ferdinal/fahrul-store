@@ -54,10 +54,6 @@ export function parseProductExcel(buffer: Buffer): ProductImportRow[] {
     throw new Error('Kolom VERSION wajib tersedia.');
   }
 
-  if (processColumns.length === 0) {
-    throw new Error('Kolom proses workflow tidak ditemukan.');
-  }
-
   return matrix.slice(1).flatMap((cells, index) => {
     const version = String(cells[versionIndex] ?? '').trim();
     const body = String(bodyIndex < 0 ? '' : cells[bodyIndex] ?? '').trim();
