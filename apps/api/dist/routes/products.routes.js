@@ -125,6 +125,7 @@ router.post('/import', authenticate, requireAdmin, upload.single('file'), async 
         // Siapkan master production process dari semua kolom proses di file,
         // termasuk proses yang belum dipakai oleh product mana pun.
         const processCodesInFile = new Set(rows.flatMap((row) => row.processCodes.map((code) => code.trim().toUpperCase())));
+        const hasWorkflowColumns = processCodesInFile.size > 0;
         const processNames = {
             PRINT: 'Printing',
             PAINT: 'Painting',
@@ -212,7 +213,7 @@ router.post('/import', authenticate, requireAdmin, upload.single('file'), async 
                             name: `${version} ${body}`.trim(),
                             version,
                             body,
-                            workflow,
+                            ...(hasWorkflowColumns ? { workflow } : {}),
                         },
                     }, { runValidators: true });
                     updated += 1;
@@ -327,6 +328,22 @@ router.post('/', authenticate, requireAdmin, async (req, res) => {
             });
         }
         const { version, body, workflow = [] } = result.data;
+        const existingProduct = await ProductModel.findOne({
+            $expr: {
+                $and: [
+                    { $eq: [{ $toUpper: { $ifNull: ['$version', ''] } }, version.toUpperCase()] },
+                    { $eq: [{ $toUpper: { $ifNull: ['$body', ''] } }, body.toUpperCase()] },
+                ],
+            },
+        })
+            .select('_id')
+            .lean();
+        if (existingProduct) {
+            return res.status(409).json({
+                success: false,
+                message: `Product dengan version "${version}" dan body "${body}" sudah ada.`,
+            });
+        }
         /**
          * Product name is generated automatically
          */

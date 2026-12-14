@@ -18,15 +18,19 @@ export function parseProductExcel(buffer) {
     const headers = (matrix[0] ?? []).map((value) => String(value ?? '').trim().toUpperCase());
     const versionIndex = Math.max(headers.indexOf('VERSION'), headers.indexOf('VERSI'));
     const bodyIndex = headers.indexOf('BODY');
-    const ignoredHeaders = new Set(['PRODUCT', 'VERSION', 'VERSI', 'BODY', 'STATUS']);
+    const ignoredHeaders = new Set([
+        'PRODUCT',
+        'NAME',
+        'VERSION',
+        'VERSI',
+        'BODY',
+        'STATUS',
+    ]);
     const processColumns = headers
         .map((code, index) => ({ code, index }))
         .filter(({ code }) => code && !ignoredHeaders.has(code));
     if (versionIndex < 0) {
         throw new Error('Kolom VERSION wajib tersedia.');
-    }
-    if (processColumns.length === 0) {
-        throw new Error('Kolom proses workflow tidak ditemukan.');
     }
     return matrix.slice(1).flatMap((cells, index) => {
         const version = String(cells[versionIndex] ?? '').trim();
